@@ -1,0 +1,90 @@
+# Safety Compliance System Configuration
+
+# Device Settings
+device: 'cuda'  # cuda, cpu
+deployment_mode: 'edge'  # edge, cloud, hybrid
+
+# Detection Settings
+detection:
+  confidence_threshold: 0.5
+  iou_threshold: 0.45
+  temporal_window: 10
+
+# Tracking Settings
+tracking:
+  type: 'bytetrack'  # bytetrack, sort, deepsort
+  max_age: 30
+  min_hits: 3
+
+# Model Paths
+models:
+  object_detector: 'models/checkpoints/yolov8n.pt'
+  ppe_detector: 'models/checkpoints/ppe_detector.pt'
+  smoke_fire_detector: 'models/checkpoints/smoke_fire_detector.pt'
+  action_recognizer: 'models/checkpoints/action_recognizer.pt'
+
+# PPE Requirements
+ppe:
+  required_items:
+    - hardhat
+    - vest
+    - gloves
+    - safety_glasses
+  check_interval: 30  # frames
+
+# Smoke/Fire Detection
+smoke_fire:
+  enabled: true
+  temporal_window: 10
+  confidence_threshold: 0.6
+
+# Action Recognition
+actions:
+  enabled: true
+  temporal_length: 16
+  unsafe_actions:
+    - running
+    - climbing_without_safety
+    - near_hazard_zone
+
+# Database Configuration
+database:
+  host: 'localhost'
+  port: 27017
+  db_name: 'safety_compliance'
+
+# Alert Configuration
+alerts:
+  enabled: true
+  video_clip_duration: 3  # seconds
+  severity_levels:
+    - low
+    - medium
+    - high
+    - critical
+
+# Streaming Configuration
+streaming:
+  rtsp_enabled: true
+  target_fps: 15
+  target_width: 1280
+  target_height: 720
+  buffer_size: 30
+
+# AWS Control Plane (optional)
+aws:
+  enabled: false
+  region: 'us-east-1'
+  config_bucket: 'safety-system-configs'
+  model_bucket: 'safety-system-models'
+
+# Multi-Camera Settings
+cameras:
+  max_cameras: 8
+  per_camera_config_dir: 'configs/camera_configs'
+
+# Performance
+performance:
+  batch_size: 1
+  num_workers: 4
+  enable_tensorrt: false

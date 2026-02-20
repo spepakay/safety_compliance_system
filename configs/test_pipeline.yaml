@@ -1,0 +1,186 @@
+cameras:
+- camera_id: test
+  enabled: true
+  location: Site
+  name: Test
+  rtsp_url: /tmp/test.mp4
+  stream_type: local_file
+  target_fps: 15.0
+clip_output_dir: /tmp/event_clips
+deployment_mode: edge
+detection:
+  confidence_threshold: 0.5
+  default_ppe_required:
+  - hardhat
+  - vest
+  device: cpu
+  enable_ppe: true
+  enable_smoke_fire: true
+  enable_vehicle: true
+  object_model: models/yolov8n.pt
+  ppe_model: models/ppe_detector.pt
+  smoke_fire_model: models/smoke_fire.pt
+  temporal_window: 10
+  vehicle_classes:
+  - forklift
+  - truck
+  - loader
+  - pallet_jack
+device:
+  backend_url: http://localhost:8001
+  device_id: edge_node_001
+  name: Warehouse Edge Node
+  site_id: site_001
+enable_video_clips: true
+frame_buffer_seconds: 30
+kafka:
+  acks: all
+  bootstrap_servers: localhost:9092
+  enabled: true
+  retries: 3
+  topic: safety-events
+logging:
+  backup_count: 5
+  file: logs/edge_node.log
+  level: INFO
+  max_size_mb: 100
+max_cameras: 8
+max_queue_size: 10000
+pixels_per_meter: 50
+post_event_seconds: 5
+pre_event_seconds: 5
+queue_db_path: /tmp/event_queue.db
+rules:
+  rules:
+  - conditions:
+    - parameters:
+        items:
+        - hardhat
+      type: ppe_missing
+    cooldown_seconds: 300
+    enabled: true
+    id: ppe_hardhat_required
+    name: Hardhat Required in All Zones
+    severity: high
+  - conditions:
+    - parameters:
+        items:
+        - vest
+      type: ppe_missing
+    cooldown_seconds: 300
+    enabled: true
+    id: ppe_vest_required
+    name: Safety Vest Required
+    severity: medium
+  - conditions:
+    - parameters:
+        distance_meters: 3.0
+        vehicle_classes:
+        - forklift
+      type: proximity
+    cooldown_seconds: 60
+    enabled: true
+    id: forklift_proximity
+    name: Forklift Proximity Alert
+    severity: critical
+    zone_ids:
+    - forklift_area
+    - warehouse_main
+  - conditions:
+    - parameters:
+        hazard_types:
+        - fire
+        - smoke
+        min_severity: medium
+      type: smoke_fire
+    cooldown_seconds: 30
+    enabled: true
+    id: smoke_fire_alert
+    name: Smoke/Fire Detection
+    severity: critical
+  zones:
+  - id: loading_zone_a
+    name: Loading Zone A
+    polygon:
+    - - 0.1
+      - 0.2
+    - - 0.5
+      - 0.2
+    - - 0.5
+      - 0.8
+    - - 0.1
+      - 0.8
+    ppe_required:
+    - hardhat
+    - vest
+    - boots
+    type: loading
+    vehicles_allowed:
+    - forklift
+    - pallet_jack
+  - id: warehouse_main
+    name: Warehouse Main Floor
+    polygon:
+    - - 0.0
+      - 0.0
+    - - 1.0
+      - 0.0
+    - - 1.0
+      - 1.0
+    - - 0.0
+      - 1.0
+    ppe_required:
+    - hardhat
+    - vest
+    type: restricted
+    vehicles_allowed:
+    - forklift
+    - truck
+  - id: forklift_area
+    name: Forklift Operating Area
+    polygon:
+    - - 0.6
+      - 0.3
+    - - 0.9
+      - 0.3
+    - - 0.9
+      - 0.7
+    - - 0.6
+      - 0.7
+    ppe_required:
+    - hardhat
+    - vest
+    - safety_glasses
+    type: hazardous
+    vehicles_allowed:
+    - forklift
+schedules:
+- enabled: true
+  id: work_hours
+  name: Standard Work Hours
+  time_windows:
+  - days:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    end_time: '17:00'
+    start_time: 08:00
+- enabled: true
+  id: night_shift
+  name: Night Shift
+  time_windows:
+  - days:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    end_time: 06:00
+    start_time: '22:00'
+target_fps: 15
+tracker_max_age: 30
+tracker_min_hits: 3

@@ -1,0 +1,27 @@
+# Edge Device Configuration
+
+device_type: 'jetson_xavier'  # jetson_xavier, jetson_orin, rtx_4080, rtx_4090
+
+# Hardware Constraints
+hardware:
+  max_cameras: 4
+  target_fps_per_camera: 15
+  gpu_memory_limit: 8192  # MB
+
+# Bandwidth Optimization
+bandwidth:
+  compress_frames: true
+  jpeg_quality: 85
+  skip_frames: false
+
+# Edge Processing
+processing:
+  enable_ppe_detection: true
+  enable_smoke_fire: true
+  enable_action_recognition: false  # Disable for resource constraints
+  
+# Cloud Communication
+cloud:
+  enabled: true
+  upload_alerts_only: true
+  upload_interval: 60  # seconds

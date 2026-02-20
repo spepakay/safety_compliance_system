@@ -1,0 +1,218 @@
+# Edge Node Configuration - Food Inspection Pipeline
+# Safety Compliance System - Food Process Inspection
+
+# Pipeline type selection
+pipeline:
+  type: "food_inspection"  # Food inspection pipeline
+
+# Device identification
+device:
+  device_id: "edge_node_food_001"
+  name: "Food Processing Edge Node"
+  site_id: "site_food_001"
+  backend_url: "http://localhost:8001"
+
+# Kafka configuration (optional - for event publishing)
+kafka:
+  enabled: false
+  bootstrap_servers: "localhost:9092"
+  topic: "food-inspection-events"
+  acks: "all"
+  retries: 3
+
+# General settings
+max_cameras: 4
+target_fps: 15
+frame_buffer_seconds: 30
+pixels_per_meter: 50
+
+# Video clip settings
+enable_video_clips: true
+pre_event_seconds: 5
+post_event_seconds: 5
+clip_output_dir: "/tmp/food_inspection_clips"
+
+# Debug visualization (full-length per-camera videos for debugging only)
+debug_visualization:
+  enabled: true            # Set to true to record per-camera debug videos
+  output_dir: "output/videos/food_debug"  # Directory for debug videos (separate from event clips)
+  draw_detections: true     # Draw raw detector outputs (hands, food objects)
+  draw_tracks: true         # Draw tracked hands with IDs
+  draw_violations: true     # Overlay violations on top of offending tracked hands/objects
+
+# Queue settings
+queue_db_path: "/tmp/food_inspection_queue.db"
+max_queue_size: 10000
+
+# Food inspection settings
+food_inspection:
+  enabled: true
+  
+  # Hand detection (MediaPipe - better accuracy and tracking)
+  hand_detection:
+    enabled: true
+    model_type: "mediapipe"  # Options: "mediapipe", "yolov8_hand" (MediaPipe recommended for better hand tracking)
+    max_hands: 2
+    min_detection_confidence: 0.5
+    min_tracking_confidence: 0.5
+    use_landmarks: true  # MediaPipe provides hand landmarks for better tracking
+  
+  # Food object detection (optimized for McDonald's, Burger King, Subway, and similar fast food chains)
+  food_detection:
+    enabled: true
+    model_type: "dino"  # Options: "dino" (GroundingDINO), "yolov8_food", "yolov9_food", "rt_detr_food"
+    model_path: null  # Path to GroundingDINO checkpoint (optional, uses uninitialized model if not specified)
+    # GroundingDINO detection prompts (like the better working project)
+    food_prompts: "burger . bun . french fries . sandwich . packaging . drink . nuggets . patty . meat"
+    box_threshold: 0.35  # Minimum confidence for box predictions
+    text_threshold: 0.25  # Minimum confidence for text similarity
+    confidence_threshold: 0.5  # General confidence threshold
+    food_classes: 
+      # Burgers and sandwiches
+      - burger
+      - hamburger
+      - cheeseburger
+      - big_mac
+      - whopper
+      - sandwich
+      - sub
+      # Chicken items
+      - chicken
+      - chicken_nuggets
+      - chicken_tenders
+      - chicken_sandwich
+      - chicken_wings
+      # Sides
+      - fries
+      - french_fries
+      - onion_rings
+      - hash_browns
+      # Wraps and salads
+      - wrap
+      - burrito
+      - salad
+      - caesar_salad
+      # Breakfast items
+      - mcmuffin
+      - pancakes
+      - sausage
+      - bacon
+      - egg
+      # Drinks and desserts
+      - drink
+      - soda
+      - coffee
+      - milkshake
+      - ice_cream
+      - apple_pie
+      - donut
+      # Pizza items
+      - pizza
+      - pizza_slice
+      # Other fast food items
+      - taco
+      - quesadilla
+      - nachos
+      - hot_dog
+  
+  # Glove detection
+  glove_detection:
+    enabled: true
+    model_type: "mobilenet"  # Options: "mobilenet", "mobilenet_v3", "efficientnet_lite", "yolov8_glove"
+    model_path: "models/glove_mobilenet.pt"  # Will use random init if not found
+    confidence_threshold: 0.6
+    input_size: 224
+  
+  # Hand tracking
+  hand_tracking:
+    enabled: true
+    tracker_type: "bytetrack"
+    max_age: 30
+    min_hits: 3
+  
+  # Rules for food inspection
+  rules:
+    require_gloves: true
+    require_gloves_zones: ["prep_area", "cooking_area"]
+    food_handling_timeout: 5.0
+    hand_washing_required: true
+
+# Alarm settings
+alarms:
+  periodic_interval_seconds: 4.0
+  pre_event_seconds: 0.5
+  post_event_seconds: 0.5
+  enabled: true
+
+# Tracker settings
+tracker_max_age: 30
+tracker_min_hits: 3
+
+# Detection settings (for fallback object detection if needed)
+detection:
+  device: "cpu"  # "cpu" or "cuda"
+  object_model: "yolov8n.pt"
+  confidence_threshold: 0.5
+  enable_ppe: false
+  enable_vehicle: false
+  enable_smoke_fire: false
+
+# Cameras configuration
+cameras:
+  - camera_id: "food_cam_001"
+    rtsp_url: "/home/saikrishna/Desktop/work/video_surviellance/data//2.mp4"
+    name: "Food Prep Area"
+    location: "Kitchen"
+    enabled: true
+    target_fps: 15
+    zones: []
+
+# Rules configuration
+rules:
+  zones: []
+  rules:
+    - id: "gloves_required_prep"
+      name: "Gloves Required in Prep Area"
+      conditions:
+        - type: "gloves_missing"
+          parameters:
+            zones: ["prep_area"]
+      severity: "high"
+      zone_ids: []
+      cooldown_seconds: 60
+      enabled: true
+    
+    - id: "food_contamination"
+      name: "Bare Hand Food Contact"
+      conditions:
+        - type: "food_contamination"
+          parameters: {}
+      severity: "critical"
+      zone_ids: []
+      cooldown_seconds: 30
+      enabled: true
+    
+    - id: "food_handling"
+      name: "Food Handling Detection"
+      conditions:
+        - type: "food_handling"
+          parameters:
+            max_distance_pixels: 50
+      severity: "medium"
+      zone_ids: []
+      cooldown_seconds: 120
+      enabled: true
+
+# FPS tracking
+fps_tracking:
+  enabled: true
+  window_size: 30
+  report_interval_seconds: 5.0
+
+# Batching (disabled for food inspection - can enable if needed)
+batching:
+  enabled: false
+  batch_size: 16
+  max_wait_time_ms: 100
+  max_queue_size: 10
+

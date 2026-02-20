@@ -1,0 +1,14 @@
+# RTSP Server Configuration
+
+# Server settings
+host: '0.0.0.0'          # Host to bind to (0.0.0.0 = all interfaces)
+port: 8554               # RTSP port
+mount_path: '/test'      # RTSP mount path (stream will be at rtsp://host:port/mount_path)
+
+# Default video settings
+loop: true               # Loop video when it ends
+fps: null                # Override FPS (null = use video's FPS)
+
+# Video file (optional - if set, starts streaming immediately)
+# video: null            # Path to video file
+

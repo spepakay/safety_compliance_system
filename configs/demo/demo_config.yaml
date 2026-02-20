@@ -1,0 +1,169 @@
+# Demo Configuration
+# Configuration for running end-to-end demo with video files
+
+# Detection settings
+detection:
+  device: "cpu"  # "cpu" or "cuda"
+  object_model: "yolov8n.pt"  # Will be auto-downloaded if missing
+  confidence_threshold: 0.5
+
+  # Enable/disable detectors
+  enable_ppe: true
+  enable_vehicle: true
+  enable_smoke_fire: true
+
+  # Default PPE requirements (when no zone-specific requirements)
+  default_ppe_required:
+    - hardhat
+    - vest
+
+  # Vehicle classes to detect
+  vehicle_classes:
+    - forklift
+    - truck
+    - loader
+    - crane
+    - pallet_jack
+
+# Tracker settings
+tracker_max_age: 30       # Max frames to keep lost track
+tracker_min_hits: 3       # Min detections before track is confirmed
+
+# Distance estimation (approximate without calibration)
+pixels_per_meter: 50      # Default pixels per meter ratio
+
+# Cooldown for demo (shorter than production)
+cooldown_seconds: 5
+
+# Zone definitions
+zones:
+  - id: "loading_zone"
+    name: "Loading Zone"
+    # Polygon points as normalized coordinates [x, y] where 0-1 covers full frame
+    polygon:
+      - [0.05, 0.3]
+      - [0.45, 0.3]
+      - [0.45, 0.95]
+      - [0.05, 0.95]
+    type: "restricted"
+    ppe_required:
+      - hardhat
+      - vest
+      - boots
+    vehicles_allowed:
+      - forklift
+      - pallet_jack
+
+  - id: "warehouse_floor"
+    name: "Warehouse Floor"
+    polygon:
+      - [0.5, 0.2]
+      - [0.95, 0.2]
+      - [0.95, 0.95]
+      - [0.5, 0.95]
+    type: "loading"
+    ppe_required:
+      - hardhat
+    vehicles_allowed:
+      - forklift
+      - truck
+      - pallet_jack
+
+  - id: "pedestrian_path"
+    name: "Pedestrian Path"
+    polygon:
+      - [0.45, 0.1]
+      - [0.55, 0.1]
+      - [0.55, 0.95]
+      - [0.45, 0.95]
+    type: "pedestrian"
+    ppe_required: []
+    vehicles_allowed: []  # No vehicles allowed
+
+# Rule definitions
+rules:
+  - id: "ppe_hardhat_required"
+    name: "Hardhat Required"
+    conditions:
+      - type: "ppe_missing"
+        parameters:
+          items:
+            - hardhat
+    severity: "high"
+    cooldown_seconds: 10
+    enabled: true
+
+  - id: "ppe_vest_required"
+    name: "Safety Vest Required"
+    conditions:
+      - type: "ppe_missing"
+        parameters:
+          items:
+            - vest
+    severity: "medium"
+    cooldown_seconds: 10
+    enabled: true
+
+  - id: "forklift_proximity_alert"
+    name: "Forklift Proximity Alert"
+    conditions:
+      - type: "proximity"
+        parameters:
+          vehicle_classes:
+            - forklift
+          distance_meters: 3.0
+    severity: "critical"
+    cooldown_seconds: 5
+    enabled: true
+
+  - id: "truck_proximity_alert"
+    name: "Truck Proximity Alert"
+    conditions:
+      - type: "proximity"
+        parameters:
+          vehicle_classes:
+            - truck
+          distance_meters: 5.0
+    severity: "high"
+    cooldown_seconds: 5
+    enabled: true
+
+  - id: "vehicle_in_pedestrian_zone"
+    name: "Vehicle in Pedestrian Zone"
+    conditions:
+      - type: "vehicle_in_zone"
+        parameters: {}
+    zone_ids:
+      - pedestrian_path
+    severity: "critical"
+    cooldown_seconds: 10
+    enabled: true
+
+  - id: "unauthorized_zone_entry"
+    name: "Unauthorized Zone Entry"
+    conditions:
+      - type: "zone_entry"
+        parameters: {}
+    zone_ids:
+      - loading_zone
+    severity: "high"
+    cooldown_seconds: 15
+    enabled: true
+
+  - id: "smoke_fire_detection"
+    name: "Smoke/Fire Detected"
+    conditions:
+      - type: "smoke_fire"
+        parameters:
+          min_severity: "medium"
+    severity: "critical"
+    cooldown_seconds: 30
+    enabled: true
+
+# Visualization settings (used by demo script)
+visualization:
+  show_zones: true
+  show_tracks: true
+  show_ppe_status: true
+  show_proximity_lines: true
+  show_info_overlay: true

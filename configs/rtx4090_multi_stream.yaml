@@ -1,0 +1,223 @@
+# RTX 4090 Multi-Stream Configuration
+# Optimized for: RTX 4090 (24GB VRAM) + Xeon Silver 4114 (10 cores) + 256GB RAM
+# Supports up to 32 simultaneous camera streams with GPU batch processing
+
+# Device identification
+device:
+  device_id: "rtx4090_edge_node"
+  name: "RTX 4090 Multi-Stream Edge Node"
+  site_id: "site_001"
+  backend_url: "http://localhost:8001"
+  disable_backend_upload: false  # Set to true for testing without backend
+
+# General settings optimized for multi-stream
+max_cameras: 32  # Support up to 32 cameras
+target_fps: 15  # Per camera FPS
+frame_buffer_seconds: 30
+pixels_per_meter: 50
+
+# Video clip settings
+enable_video_clips: true
+pre_event_seconds: 5
+post_event_seconds: 5
+clip_output_dir: "/tmp/event_clips"
+
+# Queue settings
+queue_db_path: "/tmp/event_queue.db"
+max_queue_size: 10000
+
+# Tracker settings
+tracker_max_age: 30
+tracker_min_hits: 3
+
+# Performance settings optimized for RTX 4090
+performance:
+  batch_size: 16  # RTX 4090 can handle 16 frames at once
+  num_workers: 8  # Use 8 CPU cores for preprocessing
+  enable_tensorrt: true  # Enable TensorRT for 2-3x speedup (requires model conversion)
+  max_batch_size: 32  # Maximum batch for dynamic batching
+  gpu_memory_fraction: 0.9  # Use 90% of GPU memory
+
+# Frame batching configuration
+batching:
+  enabled: true  # Enable batch processing
+  batch_size: 16  # Process 16 frames together
+  max_wait_time_ms: 100  # Max wait time for batch to fill (100ms)
+  max_queue_size: 10  # Max frames per camera queue
+
+# Detection settings
+detection:
+  device: "cuda"  # Use GPU
+  confidence_threshold: 0.5
+
+  # Model paths
+  object_model: "models/yolov8n.pt"
+  ppe_model: "models/ppe_detector.pt"
+  smoke_fire_model: "models/smoke_fire.pt"
+
+  # Feature toggles
+  enable_ppe: true
+  enable_vehicle: true
+  enable_smoke_fire: true
+
+  # Vehicle classes to detect
+  vehicle_classes:
+    - forklift
+    - truck
+    - loader
+    - pallet_jack
+    - crane
+
+  # Default PPE requirements
+  default_ppe_required:
+    - hardhat
+    - vest
+
+  # Smoke/fire temporal window
+  temporal_window: 10
+
+# Camera configurations
+# Add your camera configurations here (up to 32 cameras)
+cameras:
+  - camera_id: "cam_001"
+    rtsp_url: "rtsp://192.168.1.100:554/stream"
+    name: "Camera 001"
+    location: "Location A"
+    enabled: true
+    target_fps: 15
+    ppe_required:
+      - hardhat
+      - vest
+    zones:
+      - zone_001
+
+  - camera_id: "cam_002"
+    rtsp_url: "rtsp://192.168.1.101:554/stream"
+    name: "Camera 002"
+    location: "Location B"
+    enabled: true
+    target_fps: 15
+    ppe_required:
+      - hardhat
+      - vest
+    zones:
+      - zone_002
+
+  # Add more cameras as needed (cam_003 through cam_032)
+  # Example template:
+  # - camera_id: "cam_003"
+  #   rtsp_url: "rtsp://192.168.1.102:554/stream"
+  #   name: "Camera 003"
+  #   location: "Location C"
+  #   enabled: true
+  #   target_fps: 15
+  #   ppe_required:
+  #     - hardhat
+  #     - vest
+  #   zones: []
+
+# Rules configuration
+rules:
+  # Zone definitions
+  zones:
+    - id: "zone_001"
+      name: "Zone 001"
+      polygon:
+        - [0.1, 0.2]
+        - [0.5, 0.2]
+        - [0.5, 0.8]
+        - [0.1, 0.8]
+      type: "restricted"
+      ppe_required:
+        - hardhat
+        - vest
+      vehicles_allowed:
+        - forklift
+        - pallet_jack
+
+    - id: "zone_002"
+      name: "Zone 002"
+      polygon:
+        - [0.0, 0.0]
+        - [1.0, 0.0]
+        - [1.0, 1.0]
+        - [0.0, 1.0]
+      type: "restricted"
+      ppe_required:
+        - hardhat
+        - vest
+      vehicles_allowed:
+        - forklift
+        - truck
+
+  # Rule definitions
+  rules:
+    - id: "ppe_hardhat_required"
+      name: "Hardhat Required in All Zones"
+      conditions:
+        - type: "ppe_missing"
+          parameters:
+            items:
+              - hardhat
+      severity: "high"
+      cooldown_seconds: 300
+      enabled: true
+
+    - id: "ppe_vest_required"
+      name: "Safety Vest Required"
+      conditions:
+        - type: "ppe_missing"
+          parameters:
+            items:
+              - vest
+      severity: "medium"
+      cooldown_seconds: 300
+      enabled: true
+
+    - id: "forklift_proximity"
+      name: "Forklift Proximity Alert"
+      conditions:
+        - type: "proximity"
+          parameters:
+            vehicle_classes:
+              - forklift
+            distance_meters: 3.0
+      severity: "critical"
+      cooldown_seconds: 60
+      enabled: true
+
+    - id: "smoke_fire_alert"
+      name: "Smoke/Fire Detection"
+      conditions:
+        - type: "smoke_fire"
+          parameters:
+            hazard_types:
+              - fire
+              - smoke
+            min_severity: "medium"
+      severity: "critical"
+      cooldown_seconds: 30
+      enabled: true
+
+# Schedule definitions (optional)
+schedules:
+  - id: "work_hours"
+    name: "Standard Work Hours"
+    time_windows:
+      - start_time: "08:00"
+        end_time: "17:00"
+        days: [0, 1, 2, 3, 4]  # Mon-Fri
+    enabled: true
+
+# FPS tracking configuration
+fps_tracking:
+  window_size: 30
+  report_interval_seconds: 5.0
+
+# Logging
+logging:
+  level: "INFO"
+  file: "logs/rtx4090_edge_node.log"
+  max_size_mb: 100
+  backup_count: 5
+
