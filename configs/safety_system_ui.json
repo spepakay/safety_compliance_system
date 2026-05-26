@@ -1,0 +1,505 @@
+{
+  "cameras": [
+    {
+      "camera_id": "warehouse_loading_zone_a",
+      "site_name": "Warehouse",
+      "zonal_name": "Loading Zone",
+      "camera_name": "A",
+      "stream_type": "local_file",
+      "stream_path": "/home/saikrishna/Desktop/work/video_surviellance/data/attachments/VID-20251120-WA0061.mp4",
+      "enabled": true,
+      "subzones": [
+        {
+          "name": "default",
+          "polygon": [
+            [
+              15,
+              40
+            ],
+            [
+              637,
+              33
+            ],
+            [
+              615,
+              305
+            ],
+            [
+              16,
+              307
+            ]
+          ],
+          "pipelines": [
+            {
+              "type": "safety",
+              "assigned_server_id": "server_safety_1774977954"
+            }
+          ],
+          "type": "loading",
+          "ppe_required": [
+            "Hardhat",
+            "Safety Vest",
+            "boots"
+          ],
+          "vehicles_allowed": [
+            "forklift",
+            "pallet_jack"
+          ]
+        }
+      ],
+      "created_at": "2026-04-02T17:05:50.276023",
+      "updated_at": "2026-04-02T17:13:55.723299"
+    },
+    {
+      "camera_id": "warehouse_loading_zone_kitchen",
+      "site_name": "Warehouse",
+      "zonal_name": "Loading Zone",
+      "camera_name": "kitchen",
+      "stream_type": "local_file",
+      "stream_path": "/home/saikrishna/Desktop/work/video_surviellance/data/attachments/VID-20251120-WA0059.mp4",
+      "enabled": true,
+      "subzones": [
+        {
+          "name": "default",
+          "polygon": [],
+          "pipelines": [
+            {
+              "type": "safety",
+              "assigned_server_id": "server_safety_1774977954"
+            }
+          ],
+          "type": "loading",
+          "ppe_required": [
+            "Hardhat",
+            "Safety Vest",
+            "boots"
+          ],
+          "vehicles_allowed": [
+            "forklift",
+            "pallet_jack"
+          ]
+        }
+      ],
+      "created_at": "2026-04-02T17:43:09.589406",
+      "updated_at": "2026-04-02T17:44:01.589085"
+    },
+    {
+      "camera_id": "warehouse_loading_zone_hall_1776643499",
+      "site_name": "Warehouse",
+      "zonal_name": "Loading Zone",
+      "camera_name": "Hall",
+      "stream_type": "local_file",
+      "stream_path": "/home/saikrishna/Desktop/work/video_surviellance/data/demoTestClips/actionRecgClips/running001.mp4",
+      "enabled": true,
+      "subzones": [
+        {
+          "name": "Default",
+          "polygon": [],
+          "pipelines": [
+            {
+              "type": "safety",
+              "assigned_server_id": "server_safety_1774977954"
+            }
+          ],
+          "type": "loading",
+          "ppe_required": [
+            "Hardhat",
+            "Safety Vest",
+            "boots"
+          ],
+          "vehicles_allowed": [
+            "forklift",
+            "pallet_jack"
+          ]
+        }
+      ],
+      "created_at": "2026-04-20T00:04:59.331408",
+      "updated_at": "2026-04-20T00:12:00.535199"
+    },
+    {
+      "camera_id": "warehouse_loading_zone_main_door",
+      "site_name": "Warehouse",
+      "zonal_name": "Loading Zone",
+      "camera_name": "Main Door",
+      "stream_type": "local_file",
+      "stream_path": "/home/saikrishna/Desktop/work/video_surviellance/data/demoTestClips/actionRecgClips/falling001.mp4",
+      "enabled": true,
+      "subzones": [
+        {
+          "name": "default",
+          "polygon": [
+            [
+              24,
+              58
+            ],
+            [
+              1252,
+              50
+            ],
+            [
+              1244,
+              624
+            ],
+            [
+              26,
+              626
+            ]
+          ],
+          "pipelines": [
+            {
+              "type": "safety",
+              "assigned_server_id": "server_safety_1774977954"
+            }
+          ],
+          "type": "loading",
+          "ppe_required": [
+            "Hardhat",
+            "Safety Vest",
+            "boots"
+          ],
+          "vehicles_allowed": [
+            "forklift",
+            "pallet_jack"
+          ]
+        }
+      ],
+      "created_at": "2026-04-20T00:21:08.735276",
+      "updated_at": "2026-04-20T00:38:37.968507"
+    }
+  ],
+  "sites": [
+    "Warehouse"
+  ],
+  "zonals": [
+    {
+      "site_name": "Warehouse",
+      "zonal_name": "Loading Zone"
+    }
+  ],
+  "rules": [
+    {
+      "id": "warehouse_loading_zone_a_default_no_helmet",
+      "name": "Missing Helmet",
+      "camera_id": "warehouse_loading_zone_a",
+      "zone_ids": [
+        "warehouse_loading_zone_a_default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "high",
+      "cooldown_seconds": 300,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Hardhat"
+            ]
+          }
+        }
+      ],
+      "preset": "no_helmet",
+      "created_at": "2026-04-02T17:14:12.991048"
+    },
+    {
+      "id": "warehouse_loading_zone_a_default_no_vest",
+      "name": "Missing Safety Vest",
+      "camera_id": "warehouse_loading_zone_a",
+      "zone_ids": [
+        "warehouse_loading_zone_a_default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "high",
+      "cooldown_seconds": 300,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Safety Vest"
+            ]
+          }
+        }
+      ],
+      "preset": "no_vest",
+      "created_at": "2026-04-02T17:14:14.891038"
+    },
+    {
+      "id": "warehouse_loading_zone_a_default_no_gloves",
+      "name": "Missing Gloves",
+      "camera_id": "warehouse_loading_zone_a",
+      "zone_ids": [
+        "warehouse_loading_zone_a_default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "medium",
+      "cooldown_seconds": 300,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Gloves"
+            ]
+          }
+        }
+      ],
+      "preset": "no_gloves",
+      "created_at": "2026-04-02T17:14:17.274966"
+    },
+    {
+      "id": "warehouse_loading_zone_kitchen_default_Fire alert",
+      "name": "Fire",
+      "camera_id": "warehouse_loading_zone_kitchen",
+      "zone_ids": [
+        "warehouse_loading_zone_kitchen_default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "medium",
+      "cooldown_seconds": 60,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Safety Vest"
+            ]
+          }
+        }
+      ],
+      "preset": "Fire alert",
+      "created_at": "2026-04-02T17:48:18.022598"
+    },
+    {
+      "id": "warehouse_loading_zone_kitchen_default_Smoke alert",
+      "name": "Smoke",
+      "camera_id": "warehouse_loading_zone_kitchen",
+      "zone_ids": [
+        "warehouse_loading_zone_kitchen_default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "medium",
+      "cooldown_seconds": 60,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Safety Vest"
+            ]
+          }
+        }
+      ],
+      "preset": "Smoke alert",
+      "created_at": "2026-04-02T17:48:22.762775"
+    },
+    {
+      "id": "warehouse_loading_zone_hall_1776643499_Default_no_helmet",
+      "name": "Missing Helmet",
+      "camera_id": "warehouse_loading_zone_hall_1776643499",
+      "zone_ids": [
+        "warehouse_loading_zone_hall_1776643499_Default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "high",
+      "cooldown_seconds": 300,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Hardhat"
+            ]
+          }
+        }
+      ],
+      "preset": "no_helmet",
+      "created_at": "2026-04-20T00:12:10.599375"
+    },
+    {
+      "id": "warehouse_loading_zone_hall_1776643499_Default_no_vest",
+      "name": "Missing Safety Vest",
+      "camera_id": "warehouse_loading_zone_hall_1776643499",
+      "zone_ids": [
+        "warehouse_loading_zone_hall_1776643499_Default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "high",
+      "cooldown_seconds": 300,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Safety Vest"
+            ]
+          }
+        }
+      ],
+      "preset": "no_vest",
+      "created_at": "2026-04-20T00:12:14.339965"
+    },
+    {
+      "id": "warehouse_loading_zone_hall_1776643499_Default_Fire alert",
+      "name": "Fire",
+      "camera_id": "warehouse_loading_zone_hall_1776643499",
+      "zone_ids": [
+        "warehouse_loading_zone_hall_1776643499_Default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "medium",
+      "cooldown_seconds": 60,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Safety Vest"
+            ]
+          }
+        }
+      ],
+      "preset": "Fire alert",
+      "created_at": "2026-04-20T00:12:18.263405"
+    },
+    {
+      "id": "warehouse_loading_zone_hall_1776643499_Default_Smoke alert",
+      "name": "Smoke",
+      "camera_id": "warehouse_loading_zone_hall_1776643499",
+      "zone_ids": [
+        "warehouse_loading_zone_hall_1776643499_Default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "medium",
+      "cooldown_seconds": 60,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Safety Vest"
+            ]
+          }
+        }
+      ],
+      "preset": "Smoke alert",
+      "created_at": "2026-04-20T00:12:20.212563"
+    },
+    {
+      "id": "warehouse_loading_zone_main_door_default_no_helmet",
+      "name": "Missing Helmet",
+      "camera_id": "warehouse_loading_zone_main_door",
+      "zone_ids": [
+        "warehouse_loading_zone_main_door_default"
+      ],
+      "pipeline_type": "safety",
+      "severity": "high",
+      "cooldown_seconds": 300,
+      "enabled": true,
+      "conditions": [
+        {
+          "type": "ppe_missing",
+          "parameters": {
+            "items": [
+              "Hardhat"
+            ]
+          }
+        }
+      ],
+      "preset": "no_helmet",
+      "created_at": "2026-04-20T00:38:47.633012"
+    }
+  ],
+  "pipeline_types": [
+    "safety",
+    "food_inspection"
+  ],
+  "servers": [
+    {
+      "server_id": "server_safety_1774977954",
+      "name": "Safety-Server-01",
+      "ip_address": "192.168.1.10",
+      "pipeline_type": "safety",
+      "max_capacity": 10,
+      "created_at": "2026-03-31T17:25:54.225043"
+    },
+    {
+      "server_id": "server_food_1774977955",
+      "name": "Food-Server-01",
+      "ip_address": "192.168.1.20",
+      "pipeline_type": "food_inspection",
+      "max_capacity": 8,
+      "created_at": "2026-03-31T17:25:54.225051"
+    }
+  ],
+  "pipeline_type": "safety",
+  "detection_config": {
+    "confidence_threshold": 0.5,
+    "default_ppe_required": [
+      "Hardhat",
+      "Safety Vest"
+    ],
+    "device": "cpu",
+    "enable_action_recognition": true,
+    "enable_ppe": true,
+    "enable_smoke_fire": true,
+    "enable_vehicle": true,
+    "food_inspection": {
+      "enabled": true,
+      "food_detection": {
+        "confidence_threshold": 0.5,
+        "enabled": true,
+        "food_classes": [
+          "burger",
+          "fries",
+          "chicken",
+          "drink",
+          "salad",
+          "wrap"
+        ]
+      },
+      "glove_detection": {
+        "confidence_threshold": 0.6,
+        "enabled": true
+      },
+      "hand_detection": {
+        "enabled": true,
+        "max_hands": 2,
+        "min_detection_confidence": 0.5,
+        "min_tracking_confidence": 0.5
+      },
+      "rules": {
+        "food_handling_timeout": 5,
+        "hand_washing_required": true,
+        "require_gloves": true
+      }
+    },
+    "temporal_window": 10,
+    "vehicle_classes": [
+      "forklift",
+      "truck",
+      "loader",
+      "pallet_jack"
+    ]
+  },
+  "alarm_config": {
+    "enabled": true,
+    "periodic_interval_seconds": 4,
+    "post_event_seconds": 0.5,
+    "pre_event_seconds": 0.5
+  },
+  "video_clip_config": {
+    "clip_output_dir": "/tmp/event_clips",
+    "enable_video_clips": true,
+    "post_event_seconds": 5,
+    "pre_event_seconds": 5
+  }
+}

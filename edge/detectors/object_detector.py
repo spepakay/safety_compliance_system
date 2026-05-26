@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 # Detection classes
-PERSON_CLASSES = ['Person']
+PERSON_CLASSES = ['person']
 VEHICLE_CLASSES = ['forklift', 'truck', 'loader', 'crane', 'pallet_jack', 'car', 'bus', 'motorcycle']
 INDUSTRIAL_CLASSES = ['hardhat', 'vest', 'gloves', 'safety_glasses', 'mask', 'boots', 'fire_extinguisher', 'ladder']
 
@@ -75,7 +75,7 @@ class ObjectDetector(BaseDetector):
         self._load_model()
         logger.info(f"Object detector loaded successfully (device={device}, onnx={self.use_onnx})")
 
-    
+    # @profile
     def _load_model(self):
         """Load detection model"""
         if self.use_onnx:
@@ -170,7 +170,7 @@ class ObjectDetector(BaseDetector):
             80: 'forklift', 81: 'loader', 82: 'crane', 83: 'pallet_jack',
             84: 'hardhat', 85: 'vest', 86: 'gloves', 87: 'safety_glasses'
         }
-    
+    # @profile
     def detect(self, frame: np.ndarray) -> List[Dict]:
         """
         Detect objects in frame (thread-safe)
@@ -308,7 +308,7 @@ class ObjectDetector(BaseDetector):
         detections = self._apply_nms(detections)
 
         return detections
-    
+    # @profile
     def _apply_nms(self, detections: List[Dict]) -> List[Dict]:
         """Apply Non-Maximum Suppression"""
         if not detections:

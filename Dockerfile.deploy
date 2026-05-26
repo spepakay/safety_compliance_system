@@ -1,0 +1,16 @@
+FROM ubuntu:22.04
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends sshpass openssh-client curl && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /deploy
+COPY edge/                ./edge/
+COPY models/              ./models/
+COPY configs/             ./configs/
+COPY requirements_cpu.txt ./requirements_cpu.txt
+COPY profiling_utils.py   ./profiling_utils.py
+COPY deploy.sh .
+RUN chmod +x deploy.sh
+
+CMD ["./deploy.sh"]

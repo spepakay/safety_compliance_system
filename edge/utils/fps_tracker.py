@@ -28,6 +28,7 @@ class ProcessingStage(str, Enum):
     RULE_EVALUATION = 'rule_evaluation'
     EVENT_CREATION = 'event_creation'
     FRAME_BUFFER = 'frame_buffer'
+    ACTION_RECOGNITION = "action_recognition"
     TOTAL = 'total'
 
 
@@ -89,6 +90,10 @@ class FPSTracker:
         """
         self.window_size = window_size
         self.report_interval = report_interval
+
+        # Add a dedicated throughput counter
+        self._throughput_start_time = time.time()
+        self._throughput_frame_count = 0 
         
         # Per-camera tracking
         self._camera_stats: Dict[str, ModuleStats] = {}
@@ -158,6 +163,7 @@ class FPSTracker:
         """
         stage_key = f"{frame_token}_{stage.value}"
         with self._lock:
+            self._throughput_frame_count += 1
             self._active_timers[stage_key] = time.time()
     
     def end_stage(self, 
@@ -303,6 +309,16 @@ class FPSTracker:
     def get_system_fps(self) -> float:
         """Get overall system FPS"""
         with self._lock:
+            elapsed_time = time.time() - self._throughput_start_time
+            if elapsed_time > self.report_interval:
+                # Calculate true throughput
+                true_fps = self._throughput_frame_count / elapsed_time
+                # Reset for the next interval window
+                self._throughput_start_time = time.time()
+                self._throughput_frame_count = 0
+                self._system_stats.current_fps = true_fps
+
+                return true_fps
             return self._system_stats.current_fps
     
     def get_camera_stats(self, camera_id: str) -> Optional[Dict]:

@@ -20,6 +20,28 @@ kafka:
   acks: "all" # Wait for all replicas to acknowledge
   retries: 3 # Number of retry attempts
 
+# MinIO object storage (optional - for snapshot and clip uploads)
+minio:
+  enabled: false # Set to true to upload snapshots/clips to MinIO
+  endpoint: "localhost:9000"
+  access_key: "minioadmin"
+  secret_key: "minioadmin"
+  bucket_snapshots: "snapshots" # Bucket for JPEG snapshots
+  bucket_clips: "video-clips" # Bucket for MP4 event clips
+  secure: false
+
+# MongoDB direct write (optional - writes events to MongoDB without going via Kafka)
+mongodb:
+  enabled: false # Set to true to persist events directly to MongoDB
+  uri: "mongodb://localhost:27017/"
+  database: "warehouse_safety"
+
+# Redis real-time alerts (optional - publishes high/critical alerts for live dashboards)
+redis:
+  enabled: false # Set to true to push alerts to Redis pub/sub
+  url: "redis://localhost:6379"
+  alerts_channel: "safety_alerts" # Matches alarms_kafka/api.py WebSocket channel
+
 # General settings
 max_cameras: 8
 target_fps: 15
@@ -30,7 +52,7 @@ pixels_per_meter: 50
 enable_video_clips: true
 pre_event_seconds: 5
 post_event_seconds: 5
-clip_output_dir: "/tmp/event_clips"
+clip_output_dir: "./event_clips"
 
 # Debug visualization (full-length per-camera videos for debugging only)
 debug_visualization:
@@ -114,11 +136,15 @@ detection:
   object_model: "models/yolov8n.pt"
   ppe_model: "models/ppe_detector.pt"
   smoke_fire_model: "models/smoke_fire.pt"
+  key_point_det_model : "models/key_point_detection.pt"
+  vehicle_det_model : "models/vehicle.pt"
+  action_recognition_model : "models/action_recognition.h5"
 
   # Feature toggles
   enable_ppe: true
   enable_vehicle: true
-  enable_smoke_fire: false
+  enable_smoke_fire: true
+  enable_action_recognition : true
 
   # Vehicle classes to detect
   vehicle_classes:
@@ -136,9 +162,15 @@ detection:
   temporal_window: 10
 
 # Camera configurations
+#
+# Each camera entry has two zone-related fields:
+#   zonals  — which Zonal(s) (floor / area) this camera belongs to (organisational, matches the
+#             Zonal table in the database)
+#   zones   — slugs of the drawn polygon zones that apply to this camera; each slug must have a
+#             matching entry in rules.zones below (with polygon coordinates)
 cameras:
   - camera_id: "cam_001"
-    rtsp_url: "/home/chaithu/Desktop/work/video_analytics/data/attachments/VID-20251120-WA0066.mp4"
+    rtsp_url: "/home/saikrishna/Desktop/work/video_surviellance/data/demoTestClips/actionRecgClips/falling001.mp4"
     name: "Loading Dock Camera"
     location: "Loading Dock A"
     enabled: true
@@ -147,11 +179,13 @@ cameras:
       - Hardhat
       - Safety Vest
       - boots
-    zones:
-      - loading_zone_a
+    zonals:                   # Zonal / floor-area this camera is assigned to
+      - loading_dock_a
+    zones:                    # Drawn polygon zones for this camera (matched in rules.zones)
+      - loading_zone_a        # Safety / PPE zone covering the loading bay
 
   # - camera_id: "cam_002"
-  #   rtsp_url: "rtsp://192.168.1.101:554/stream"
+  #   rtsp_url: "../../../data/attachments/VID-20251120-WA0050.mp4" # "rtsp://admin:Server@12@192.168.1.16:554/"
   #   name: "Warehouse Floor Camera"
   #   location: "Main Warehouse"
   #   enabled: true
@@ -159,21 +193,26 @@ cameras:
   #   ppe_required:
   #     - Hardhat
   #     - Safety Vest
-  #   zones:
-  #     - warehouse_main
-  #     - forklift_area
+  #   zonals:                   # Zonal / floor-area
+  #     - main_warehouse
+  #   zones:                    # Drawn polygon zones for this camera
+  #     - warehouse_main        # General warehouse floor zone
+  #     - forklift_area         # High-risk forklift operating zone
 
 # Rules configuration
 rules:
-  # Zone definitions
+  # Drawn polygon zone definitions.
+  # Each entry here corresponds to a CameraZone drawn in the UI.
+  # The id must match a slug listed in cameras[n].zones above.
+  # Coordinates are normalised (0.0–1.0 relative to frame width/height).
   zones:
     - id: "loading_zone_a"
       name: "Loading Zone A"
       polygon:
-        - [192, 357]
-        - [1056, 401]
-        - [1056, 2100]
-        - [192, 2100]
+        - [0.10, 0.33]
+        - [0.55, 0.37]
+        - [0.55, 0.97]
+        - [0.10, 0.97]
       type: "loading"
       ppe_required:
         - Hardhat
@@ -186,10 +225,10 @@ rules:
     - id: "warehouse_main"
       name: "Warehouse Main Floor"
       polygon:
-        - [192, 357]
-        - [1056, 401]
-        - [1056, 2100]
-        - [192, 2100]
+        - [0.10, 0.33]
+        - [0.55, 0.37]
+        - [0.55, 0.97]
+        - [0.10, 0.97]
       type: "restricted"
       ppe_required:
         # - Hardhat
@@ -201,10 +240,10 @@ rules:
     - id: "forklift_area"
       name: "Forklift Operating Area"
       polygon:
-        - [0.6, 0.3]
-        - [0.9, 0.3]
-        - [0.9, 0.7]
-        - [0.6, 0.7]
+        - [0.60, 0.30]
+        - [0.90, 0.30]
+        - [0.90, 0.70]
+        - [0.60, 0.70]
       type: "hazardous"
       ppe_required:
         # - Hardhat
@@ -261,6 +300,17 @@ rules:
               - fire
               - smoke
             min_severity: "medium"
+      severity: "critical"
+      cooldown_seconds: 300
+      enabled: true
+    - id: "action_detected_alert"
+      name: "Action Detected Alert"
+      conditions:
+        - type: "action_detected"
+          parameters:
+            actions:
+              - falling
+              - running
       severity: "critical"
       cooldown_seconds: 30
       enabled: true

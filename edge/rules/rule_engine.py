@@ -163,6 +163,13 @@ class TemporalSmoother:
             for key in keys_to_remove:
                 del self._history[key]
 
+    def cleanup_stale_tracks(self, active_track_ids: Set[int]):
+        """Remove history for tracks that are no longer active"""
+        with self._lock:
+            stale = [k for k in self._history if k[0] not in active_track_ids]
+            for key in stale:
+                del self._history[key]
+
     def reset(self):
         """Reset all history"""
         with self._lock:
@@ -276,7 +283,7 @@ class RuleEngine:
         context = context or {}
 
         # Separate persons and vehicles
-        persons = [d for d in detections if d.get('class_name', '').lower() == 'Person']
+        persons = [d for d in detections if d.get('class_name', '').lower() == 'person']
         vehicles = [d for d in detections if d.get('vehicle_type')]
         logger.info(f"[RULE_ENGINE] Separated: {len(persons)} persons, {len(vehicles)} vehicles")
 
@@ -494,6 +501,7 @@ class RuleEngine:
         """Evaluate a single rule"""
         logger.info(f"[RULE_ENGINE] _evaluate_rule() called for rule {rule.id} with {len(rule.conditions)} conditions")
         violations = []
+        logger.info(f"[RULE_ENGINE] _evaluate_rule() called for rule {rule.id} with {(rule.conditions)} conditions, sai")
 
         for cond_idx, condition in enumerate(rule.conditions):
             logger.info(f"[RULE_ENGINE] Evaluating condition {cond_idx+1}/{len(rule.conditions)}: {condition.type}")
@@ -601,6 +609,7 @@ class RuleEngine:
                     person_zones = self.zone_manager.get_zones_for_bbox(bbox, frame_size)
                     logger.info(f"[RULE_ENGINE] Person {person_idx+1} is in {len(person_zones)} zones")
                     person_zone_ids = [z.id for z in person_zones]
+                    logger.info(f"[RULE_ENGINE] Person {person_idx+1} has zones: {person_zone_ids}")
                     if not any(z in rule.zone_ids for z in person_zone_ids):
                         continue
                     zone_id = next((z for z in person_zone_ids if z in rule.zone_ids), None)
@@ -627,9 +636,9 @@ class RuleEngine:
                 # Check cooldown
                 logger.info(f"[RULE_ENGINE] Checking cooldown for person {person_idx+1}, track_id={track_id}, rule={rule.id}")
                 try:
-                    cooldown_allowed=True
-                    # cooldown_allowed = self.cooldown_manager.check_and_start_cooldown(track_id, rule.id)
-                    # logger.info(f"[RULE_ENGINE] Cooldown check returned: {cooldown_allowed}")
+                    cooldown_allowed = self.cooldown_manager.check_and_start_cooldown(track_id, rule.id)
+                    #cooldown_allowed = True
+                    logger.info(f"[RULE_ENGINE] Cooldown check returned: {cooldown_allowed}")
                     if not cooldown_allowed:
                         logger.info(f"[RULE_ENGINE] Cooldown filtered out violation for person {person_idx+1}")
                         continue
@@ -841,16 +850,19 @@ class RuleEngine:
         if not prohibited_actions or detected_actions is None:
             return violations
 
-        for person in persons:
+        for person in detected_actions:
             track_id = person.get('track_id', -1)
             bbox = person.get('bbox', [])
             confidence = person.get('confidence', 0.0)
 
-            if confidence < rule.confidence_threshold:
-                continue
+            # if confidence < rule.confidence_threshold:
+            #     continue
 
-            person_actions = set(detected_actions.get(track_id, []))
-            detected_prohibited = person_actions & prohibited_actions
+            raw_actions = person.get("action_label")
+            if not raw_actions:
+                continue
+            action_list = raw_actions if isinstance(raw_actions, list) else [raw_actions]
+            detected_prohibited = next((a for a in action_list if a in prohibited_actions), None)
 
             if detected_prohibited:
                 # Apply temporal smoothing
@@ -872,8 +884,8 @@ class RuleEngine:
                     zone_id=None,
                     confidence=confidence,
                     details={
-                        'detected_actions': list(detected_prohibited),
-                        'all_actions': list(person_actions)
+                        'detected_actions': [detected_prohibited],
+                        'all_actions': action_list
                     },
                     frame_id=self._frame_id
                 ))
@@ -904,8 +916,8 @@ class RuleEngine:
             if hazard_type not in hazard_types:
                 continue
 
-            if confidence < rule.confidence_threshold:
-                continue
+            # if confidence < rule.confidence_threshold:
+            #     continue
 
             severity_idx = severity_order.index(severity) if severity in severity_order else 0
             if severity_idx < min_severity_idx:
@@ -940,9 +952,7 @@ class RuleEngine:
         """Clean up data for tracks that no longer exist"""
         self.cooldown_manager.cleanup_stale_tracks(active_track_ids)
         for smoother in self._smoothers.values():
-            for track_id in list(active_track_ids):
-                # Keep active tracks, remove others implicitly
-                pass
+            smoother.cleanup_stale_tracks(active_track_ids)
 
     def get_stats(self) -> Dict:
         """Get engine statistics"""

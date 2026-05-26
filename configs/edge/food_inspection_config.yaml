@@ -160,7 +160,7 @@ detection:
 # Cameras configuration
 cameras:
   - camera_id: "food_cam_001"
-    rtsp_url: "data/mc_donalds/input_videos/2.mp4"
+    rtsp_url: "C:/Users/Chandana/Downloads/2.mp4"
     name: "Food Prep Area"
     location: "Kitchen"
     enabled: true

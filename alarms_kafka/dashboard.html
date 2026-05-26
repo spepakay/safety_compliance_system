@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Event Analytics Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root {
+            --bg-primary: #0f172a;
+            --bg-secondary: #1e293b;
+            --bg-card: #334155;
+            --text-primary: #f1f5f9;
+            --text-secondary: #94a3b8;
+            --accent: #3b82f6;
+            --success: #22c55e;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+            --critical: #dc2626;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+        }
+
+        .header {
+            background: var(--bg-secondary);
+            padding: 1rem 2rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--bg-card);
+        }
+
+        .header h1 {
+            font-size: 1.5rem;
+            font-weight: 600;
+        }
+
+        .header-status {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+        }
+
+        .status-indicator {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--success);
+            animation: pulse 2s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        .container {
+            padding: 1.5rem;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1rem;
+            margin-bottom: 1.5rem;
+        }
+
+        .stat-card {
+            background: var(--bg-secondary);
+            border-radius: 12px;
+            padding: 1.25rem;
+            border: 1px solid var(--bg-card);
+        }
+
+        .stat-card.critical {
+            border-color: var(--critical);
+            background: linear-gradient(135deg, var(--bg-secondary) 0%, rgba(220, 38, 38, 0.1) 100%);
+        }
+
+        .stat-label {
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+            margin-bottom: 0.5rem;
+        }
+
+        .stat-value {
+            font-size: 2rem;
+            font-weight: 700;
+        }
+
+        .stat-change {
+            font-size: 0.75rem;
+            margin-top: 0.25rem;
+        }
+
+        .stat-change.positive { color: var(--success); }
+        .stat-change.negative { color: var(--danger); }
+
+        .main-grid {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 1.5rem;
+        }
+
+        @media (max-width: 1200px) {
+            .main-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .card {
+            background: var(--bg-secondary);
+            border-radius: 12px;
+            border: 1px solid var(--bg-card);
+            overflow: hidden;
+        }
+
+        .card-header {
+            padding: 1rem 1.25rem;
+            border-bottom: 1px solid var(--bg-card);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .card-title {
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .card-body {
+            padding: 1.25rem;
+        }
+
+        .chart-container {
+            position: relative;
+            height: 250px;
+        }
+
+        .charts-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1.5rem;
+            margin-bottom: 1.5rem;
+        }
+
+        @media (max-width: 900px) {
+            .charts-row {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .event-list {
+            max-height: 400px;
+            overflow-y: auto;
+        }
+
+        .event-item {
+            display: flex;
+            align-items: flex-start;
+            padding: 0.75rem 0;
+            border-bottom: 1px solid var(--bg-card);
+            gap: 0.75rem;
+        }
+
+        .event-item:last-child {
+            border-bottom: none;
+        }
+
+        .event-severity {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            margin-top: 0.25rem;
+            flex-shrink: 0;
+        }
+
+        .event-severity.critical { background: var(--critical); }
+        .event-severity.high { background: var(--warning); }
+        .event-severity.medium { background: #eab308; }
+        .event-severity.low { background: var(--success); }
+        .event-severity.info { background: var(--accent); }
+
+        .event-content {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .event-title {
+            font-size: 0.875rem;
+            font-weight: 500;
+            margin-bottom: 0.25rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .event-meta {
+            font-size: 0.75rem;
+            color: var(--text-secondary);
+            display: flex;
+            gap: 1rem;
+        }
+
+        .event-domain {
+            padding: 0.125rem 0.5rem;
+            background: var(--bg-card);
+            border-radius: 4px;
+            font-size: 0.75rem;
+            text-transform: uppercase;
+        }
+
+        .alert-item {
+            background: var(--bg-card);
+            border-radius: 8px;
+            padding: 0.75rem;
+            margin-bottom: 0.5rem;
+            border-left: 3px solid var(--danger);
+        }
+
+        .alert-item.acknowledged {
+            opacity: 0.6;
+            border-left-color: var(--text-secondary);
+        }
+
+        .alert-summary {
+            font-size: 0.875rem;
+            margin-bottom: 0.25rem;
+        }
+
+        .alert-time {
+            font-size: 0.75rem;
+            color: var(--text-secondary);
+        }
+
+        .btn {
+            padding: 0.5rem 1rem;
+            border-radius: 6px;
+            border: none;
+            cursor: pointer;
+            font-size: 0.875rem;
+            transition: all 0.2s;
+        }
+
+        .btn-primary {
+            background: var(--accent);
+            color: white;
+        }
+
+        .btn-primary:hover {
+            background: #2563eb;
+        }
+
+        .btn-sm {
+            padding: 0.25rem 0.5rem;
+            font-size: 0.75rem;
+        }
+
+        .filter-bar {
+            display: flex;
+            gap: 0.5rem;
+            margin-bottom: 1rem;
+        }
+
+        .filter-btn {
+            padding: 0.375rem 0.75rem;
+            background: var(--bg-card);
+            border: none;
+            border-radius: 6px;
+            color: var(--text-secondary);
+            cursor: pointer;
+            font-size: 0.75rem;
+            transition: all 0.2s;
+        }
+
+        .filter-btn.active {
+            background: var(--accent);
+            color: white;
+        }
+
+        .domain-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            margin-top: 1rem;
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 0.375rem;
+            font-size: 0.75rem;
+            color: var(--text-secondary);
+        }
+
+        .legend-color {
+            width: 12px;
+            height: 12px;
+            border-radius: 3px;
+        }
+
+        .loading {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 2rem;
+            color: var(--text-secondary);
+        }
+
+        .toast-container {
+            position: fixed;
+            top: 1rem;
+            right: 1rem;
+            z-index: 1000;
+        }
+
+        .toast {
+            background: var(--bg-card);
+            border-radius: 8px;
+            padding: 1rem;
+            margin-bottom: 0.5rem;
+            border-left: 4px solid var(--danger);
+            animation: slideIn 0.3s ease;
+            max-width: 350px;
+        }
+
+        @keyframes slideIn {
+            from {
+                transform: translateX(100%);
+                opacity: 0;
+            }
+            to {
+                transform: translateX(0);
+                opacity: 1;
+            }
+        }
+
+        .toast-title {
+            font-weight: 600;
+            margin-bottom: 0.25rem;
+        }
+
+        .toast-body {
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: var(--bg-primary);
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: var(--bg-card);
+            border-radius: 3px;
+        }
+    </style>
+</head>
+<body>
+    <header class="header">
+        <h1>Event Analytics Dashboard</h1>
+        <div class="header-status">
+            <div class="status-indicator">
+                <span class="status-dot" id="connectionStatus"></span>
+                <span id="connectionText">Connected</span>
+            </div>
+            <span id="lastUpdate" style="font-size: 0.75rem; color: var(--text-secondary);"></span>
+        </div>
+    </header>
+
+    <div class="container">
+        <!-- Stats Cards -->
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-label">Events (24h)</div>
+                <div class="stat-value" id="totalEvents">-</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Alerts (24h)</div>
+                <div class="stat-value" id="totalAlerts">-</div>
+            </div>
+            <div class="stat-card critical">
+                <div class="stat-label">Critical Alerts</div>
+                <div class="stat-value" id="criticalAlerts">-</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">PPE Violations</div>
+                <div class="stat-value" id="ppeViolations">-</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Active Incidents</div>
+                <div class="stat-value" id="activeIncidents">-</div>
+            </div>
+        </div>
+
+        <!-- Charts Row -->
+        <div class="charts-row">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">Events Over Time (24h)</span>
+                </div>
+                <div class="card-body">
+                    <div class="chart-container">
+                        <canvas id="eventsChart"></canvas>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">Distribution by Domain</span>
+                </div>
+                <div class="card-body">
+                    <div class="chart-container">
+                        <canvas id="domainChart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Main Content -->
+        <div class="main-grid">
+            <!-- Events List -->
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">Recent Events</span>
+                    <div class="filter-bar">
+                        <button class="filter-btn active" data-filter="all">All</button>
+                        <button class="filter-btn" data-filter="critical">Critical</button>
+                        <button class="filter-btn" data-filter="high">High</button>
+                        <button class="filter-btn" data-filter="vision">Vision</button>
+                        <button class="filter-btn" data-filter="safety">Safety</button>
+                    </div>
+                </div>
+                <div class="card-body">
+                    <div class="event-list" id="eventList">
+                        <div class="loading">Loading events...</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Alerts Panel -->
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">Active Alerts</span>
+                    <button class="btn btn-sm btn-primary" onclick="acknowledgeAll()">Ack All</button>
+                </div>
+                <div class="card-body">
+                    <div id="alertList">
+                        <div class="loading">Loading alerts...</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script>
+        // Configuration
+        const API_BASE = window.location.origin;
+        const WS_BASE = `ws://${window.location.host}`;
+
+        // State
+        let eventsChart = null;
+        let domainChart = null;
+        let ws = null;
+        let allEvents = [];
+
+        // Colors
+        const domainColors = {
+            vision: '#3b82f6',
+            safety: '#ef4444',
+            access: '#22c55e',
+            environmental: '#06b6d4',
+            fire: '#f59e0b',
+            equipment: '#8b5cf6',
+            fleet: '#ec4899',
+            security: '#6366f1',
+        };
+
+        const severityColors = {
+            critical: '#dc2626',
+            high: '#f59e0b',
+            medium: '#eab308',
+            low: '#22c55e',
+            info: '#3b82f6',
+        };
+
+        // Initialize
+        document.addEventListener('DOMContentLoaded', () => {
+            initCharts();
+            loadDashboardData();
+            connectWebSocket();
+            setupFilters();
+
+            // Refresh every 30 seconds
+            setInterval(loadDashboardData, 30000);
+        });
+
+        // Charts
+        function initCharts() {
+            const eventsCtx = document.getElementById('eventsChart').getContext('2d');
+            eventsChart = new Chart(eventsCtx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [{
+                        label: 'Events',
+                        data: [],
+                        borderColor: '#3b82f6',
+                        backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                        fill: true,
+                        tension: 0.4,
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: {
+                        legend: { display: false }
+                    },
+                    scales: {
+                        x: {
+                            grid: { color: 'rgba(255,255,255,0.1)' },
+                            ticks: { color: '#94a3b8' }
+                        },
+                        y: {
+                            grid: { color: 'rgba(255,255,255,0.1)' },
+                            ticks: { color: '#94a3b8' }
+                        }
+                    }
+                }
+            });
+
+            const domainCtx = document.getElementById('domainChart').getContext('2d');
+            domainChart = new Chart(domainCtx, {
+                type: 'doughnut',
+                data: {
+                    labels: [],
+                    datasets: [{
+                        data: [],
+                        backgroundColor: Object.values(domainColors),
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: {
+                        legend: {
+                            position: 'right',
+                            labels: { color: '#94a3b8' }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Load Dashboard Data
+        async function loadDashboardData() {
+            try {
+                const response = await fetch(`${API_BASE}/api/stats/dashboard`);
+                const data = await response.json();
+
+                // Update stats
+                document.getElementById('totalEvents').textContent = data.total_events_24h.toLocaleString();
+                document.getElementById('totalAlerts').textContent = data.total_alerts_24h.toLocaleString();
+                document.getElementById('criticalAlerts').textContent = data.critical_alerts.toLocaleString();
+                document.getElementById('ppeViolations').textContent = data.ppe_violations.toLocaleString();
+                document.getElementById('activeIncidents').textContent = data.active_incidents.toLocaleString();
+
+                // Update events chart
+                eventsChart.data.labels = data.events_per_hour.map(h => h.hour);
+                eventsChart.data.datasets[0].data = data.events_per_hour.map(h => h.count);
+                eventsChart.update();
+
+                // Update domain chart
+                const domains = Object.keys(data.domain_distribution);
+                domainChart.data.labels = domains;
+                domainChart.data.datasets[0].data = Object.values(data.domain_distribution);
+                domainChart.data.datasets[0].backgroundColor = domains.map(d => domainColors[d] || '#64748b');
+                domainChart.update();
+
+                // Update events list
+                allEvents = data.recent_events;
+                renderEvents(allEvents);
+
+                // Update alerts list
+                renderAlerts(data.recent_alerts);
+
+                // Update last update time
+                document.getElementById('lastUpdate').textContent =
+                    `Updated: ${new Date().toLocaleTimeString()}`;
+
+            } catch (error) {
+                console.error('Failed to load dashboard data:', error);
+            }
+        }
+
+        // Render Events
+        function renderEvents(events) {
+            const container = document.getElementById('eventList');
+
+            if (!events || events.length === 0) {
+                container.innerHTML = '<div class="loading">No events found</div>';
+                return;
+            }
+
+            container.innerHTML = events.map(event => {
+                const severity = event.severity || 'info';
+                const domain = event._domain || 'unknown';
+                const eventType = event.type || event.analytics_type || 'event';
+                const timestamp = event.timestamp ? new Date(event.timestamp).toLocaleString() : '';
+
+                return `
+                    <div class="event-item" data-severity="${severity}" data-domain="${domain}">
+                        <div class="event-severity ${severity}"></div>
+                        <div class="event-content">
+                            <div class="event-title">${eventType}</div>
+                            <div class="event-meta">
+                                <span class="event-domain">${domain}</span>
+                                <span>${timestamp}</span>
+                                <span>${event.event_id || ''}</span>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        // Render Alerts
+        function renderAlerts(alerts) {
+            const container = document.getElementById('alertList');
+
+            if (!alerts || alerts.length === 0) {
+                container.innerHTML = '<div class="loading">No active alerts</div>';
+                return;
+            }
+
+            container.innerHTML = alerts.map(alert => {
+                const acked = alert.acknowledged ? 'acknowledged' : '';
+                const time = alert.created_at ? new Date(alert.created_at).toLocaleString() : '';
+
+                return `
+                    <div class="alert-item ${acked}">
+                        <div class="alert-summary">${alert.summary || 'Alert'}</div>
+                        <div class="alert-time">${time}</div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        // WebSocket Connection
+        function connectWebSocket() {
+            try {
+                ws = new WebSocket(`${WS_BASE}/ws/alerts`);
+
+                ws.onopen = () => {
+                    document.getElementById('connectionStatus').style.background = '#22c55e';
+                    document.getElementById('connectionText').textContent = 'Connected';
+                };
+
+                ws.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    showToast(data);
+                    loadDashboardData(); // Refresh data
+                };
+
+                ws.onclose = () => {
+                    document.getElementById('connectionStatus').style.background = '#ef4444';
+                    document.getElementById('connectionText').textContent = 'Disconnected';
+                    // Reconnect after 5 seconds
+                    setTimeout(connectWebSocket, 5000);
+                };
+
+                ws.onerror = (error) => {
+                    console.error('WebSocket error:', error);
+                };
+
+            } catch (error) {
+                console.error('WebSocket connection failed:', error);
+            }
+        }
+
+        // Toast Notifications
+        function showToast(alert) {
+            const container = document.getElementById('toastContainer');
+            const toast = document.createElement('div');
+            toast.className = 'toast';
+            toast.innerHTML = `
+                <div class="toast-title">${alert.severity?.toUpperCase() || 'ALERT'}</div>
+                <div class="toast-body">${alert.summary || 'New alert received'}</div>
+            `;
+            container.appendChild(toast);
+
+            // Remove after 5 seconds
+            setTimeout(() => {
+                toast.remove();
+            }, 5000);
+        }
+
+        // Filters
+        function setupFilters() {
+            const filterBtns = document.querySelectorAll('.filter-btn');
+            filterBtns.forEach(btn => {
+                btn.addEventListener('click', () => {
+                    filterBtns.forEach(b => b.classList.remove('active'));
+                    btn.classList.add('active');
+
+                    const filter = btn.dataset.filter;
+                    filterEvents(filter);
+                });
+            });
+        }
+
+        function filterEvents(filter) {
+            let filtered = allEvents;
+
+            if (filter !== 'all') {
+                filtered = allEvents.filter(event => {
+                    if (filter === 'critical' || filter === 'high') {
+                        return event.severity === filter;
+                    }
+                    return event._domain === filter;
+                });
+            }
+
+            renderEvents(filtered);
+        }
+
+        // Acknowledge All
+        async function acknowledgeAll() {
+            try {
+                const response = await fetch(`${API_BASE}/api/alerts?acknowledged=false&limit=50`);
+                const alerts = await response.json();
+
+                for (const alert of alerts) {
+                    await fetch(`${API_BASE}/api/alerts/${alert.id}/acknowledge`, {
+                        method: 'POST'
+                    });
+                }
+
+                loadDashboardData();
+            } catch (error) {
+                console.error('Failed to acknowledge alerts:', error);
+            }
+        }
+    </script>
+</body>
+</html>

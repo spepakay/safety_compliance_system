@@ -1,0 +1,264 @@
+alarms:
+  enabled: true
+  periodic_interval_seconds: 4.0
+  post_event_seconds: 0.5
+  pre_event_seconds: 0.5
+cameras:
+- camera_id: warehouse_loading_zone_hall_1776643499
+  enabled: true
+  location: ''
+  name: warehouse_loading_zone_hall_1776643499
+  rtsp_url: /home/saikrishna/Desktop/work/video_surviellance/data/demoTestClips/actionRecgClips/running001.mp4
+  stream_type: local_file
+  target_fps: 15.0
+clip_output_dir: /tmp/event_clips
+debug_visualization:
+  draw_detections: true
+  draw_tracks: true
+  draw_violations: true
+  enabled: true
+  output_dir: output/videos/debug
+deployment_mode: edge
+detection:
+  action_recognition_model: models/action_recognition.h5
+  confidence_threshold: 0.5
+  default_ppe_required:
+  - Safety Vest
+  device: cuda
+  enable_action_recognition: true
+  enable_ppe: true
+  enable_smoke_fire: true
+  enable_vehicle: true
+  key_point_det_model: models/key_point_detection.pt
+  object_model: models/yolov8n.pt
+  ppe_model: models/ppe_detector.pt
+  smoke_fire_model: models/smoke_fire.pt
+  temporal_window: 10
+  vehicle_classes:
+  - forklift
+  - truck
+  - loader
+  - pallet_jack
+  vehicle_det_model: models/vehicle.pt
+device:
+  backend_url: http://localhost:8001
+  device_id: edge_node_001
+  name: Warehouse Edge Node
+  site_id: site_001
+enable_video_clips: true
+food_inspection:
+  enabled: true
+  food_detection:
+    confidence_threshold: 0.5
+    enabled: true
+    food_classes:
+    - burger
+    - fries
+    - chicken
+    - drink
+    - salad
+    - wrap
+    model_path: yolov8n.pt
+    model_type: yolov8_food
+  glove_detection:
+    confidence_threshold: 0.6
+    enabled: true
+    input_size: 224
+    model_path: models/glove_mobilenet.pt
+    model_type: mobilenet
+  hand_detection:
+    enabled: true
+    max_hands: 2
+    min_detection_confidence: 0.5
+    min_tracking_confidence: 0.5
+    model_type: mediapipe
+    use_landmarks: true
+  hand_tracking:
+    enabled: true
+    max_age: 30
+    min_hits: 3
+    tracker_type: bytetrack
+  rules:
+    food_handling_timeout: 5.0
+    hand_washing_required: true
+    require_gloves: true
+    require_gloves_zones:
+    - prep_area
+    - cooking_area
+frame_buffer_seconds: 30
+generated_runtime:
+  assigned_pipeline_types:
+  - ppe_detection
+  calibration:
+    calibrated_camera_ids: []
+    distance_rules_enabled: false
+    missing_camera_ids:
+    - warehouse_loading_zone_hall_1776643499
+  per_camera_pipeline_types:
+    warehouse_loading_zone_hall_1776643499:
+    - ppe_detection
+kafka:
+  enabled: false
+logging:
+  backup_count: 5
+  file: logs/edge_node.log
+  level: INFO
+  max_size_mb: 100
+max_cameras: 8
+max_queue_size: 10000
+pipeline:
+  type: safety
+pixels_per_meter: 50
+post_event_seconds: 5
+pre_event_seconds: 5
+queue_db_path: /tmp/event_queue.db
+rules:
+  rules:
+  - camera_id: warehouse_loading_zone_hall_1776643499
+    conditions:
+    - parameters:
+        items:
+        - Hardhat
+      type: ppe_missing
+    cooldown_seconds: 300
+    created_at: '2026-04-20T00:12:10.599375'
+    enabled: true
+    id: warehouse_loading_zone_hall_1776643499_Default_no_helmet
+    name: Missing Helmet
+    pipeline_type: safety
+    preset: no_helmet
+    severity: high
+    zone_ids:
+    - warehouse_loading_zone_hall_1776643499_Default
+  - camera_id: warehouse_loading_zone_hall_1776643499
+    conditions:
+    - parameters:
+        items:
+        - Safety Vest
+      type: ppe_missing
+    cooldown_seconds: 300
+    created_at: '2026-04-20T00:12:14.339965'
+    enabled: true
+    id: warehouse_loading_zone_hall_1776643499_Default_no_vest
+    name: Missing Safety Vest
+    pipeline_type: safety
+    preset: no_vest
+    severity: high
+    zone_ids:
+    - warehouse_loading_zone_hall_1776643499_Default
+  - camera_id: warehouse_loading_zone_hall_1776643499
+    conditions:
+    - parameters:
+        items:
+        - Safety Vest
+      type: ppe_missing
+    cooldown_seconds: 60
+    created_at: '2026-04-20T00:12:18.263405'
+    enabled: true
+    id: warehouse_loading_zone_hall_1776643499_Default_Fire alert
+    name: Fire
+    pipeline_type: safety
+    preset: Fire alert
+    severity: medium
+    zone_ids:
+    - warehouse_loading_zone_hall_1776643499_Default
+  - camera_id: warehouse_loading_zone_hall_1776643499
+    conditions:
+    - parameters:
+        items:
+        - Safety Vest
+      type: ppe_missing
+    cooldown_seconds: 60
+    created_at: '2026-04-20T00:12:20.212563'
+    enabled: true
+    id: warehouse_loading_zone_hall_1776643499_Default_Smoke alert
+    name: Smoke
+    pipeline_type: safety
+    preset: Smoke alert
+    severity: medium
+    zone_ids:
+    - warehouse_loading_zone_hall_1776643499_Default
+  zones:
+  - id: loading_zone_a
+    name: Loading Zone A
+    polygon:
+    - - 192
+      - 357
+    - - 1056
+      - 401
+    - - 1056
+      - 2100
+    - - 192
+      - 2100
+    ppe_required:
+    - Hardhat
+    - Safety Vest
+    - boots
+    type: loading
+    vehicles_allowed:
+    - forklift
+    - pallet_jack
+  - id: warehouse_main
+    name: Warehouse Main Floor
+    polygon:
+    - - 192
+      - 357
+    - - 1056
+      - 401
+    - - 1056
+      - 2100
+    - - 192
+      - 2100
+    ppe_required:
+    - Safety Vest
+    type: restricted
+    vehicles_allowed:
+    - forklift
+    - truck
+  - id: forklift_area
+    name: Forklift Operating Area
+    polygon:
+    - - 0.6
+      - 0.3
+    - - 0.9
+      - 0.3
+    - - 0.9
+      - 0.7
+    - - 0.6
+      - 0.7
+    ppe_required:
+    - Safety Vest
+    - safety_glasses
+    type: hazardous
+    vehicles_allowed:
+    - forklift
+schedules:
+- enabled: true
+  id: work_hours
+  name: Standard Work Hours
+  time_windows:
+  - days:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    end_time: '17:00'
+    start_time: 08:00
+- enabled: true
+  id: night_shift
+  name: Night Shift
+  time_windows:
+  - days:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    end_time: 06:00
+    start_time: '22:00'
+target_fps: 15
+tracker_max_age: 30
+tracker_min_hits: 3

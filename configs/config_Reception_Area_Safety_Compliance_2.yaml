@@ -1,0 +1,190 @@
+pipeline:
+  type: safety_compliance
+device:
+  device_id: edge_local_server
+  name: Local_server
+  site_id: Head Office
+  backend_url: http://host.docker.internal:8000
+kafka:
+  enabled: true
+  bootstrap_servers: kafka:9092
+  topic: safety-events
+  acks: all
+  retries: 3
+minio:
+  enabled: true
+  endpoint: minio:9000
+  access_key: minioadmin
+  secret_key: minioadmin
+  bucket_snapshots: snapshots
+  bucket_clips: video-clips
+  secure: false
+mongodb:
+  enabled: true
+  uri: mongodb://mongodb:27017/
+  database: warehouse_safety
+redis:
+  enabled: true
+  url: redis://redis:6379
+  alerts_channel: safety_alerts
+max_cameras: 8
+target_fps: 15
+frame_buffer_seconds: 30
+pixels_per_meter: 50
+enable_video_clips: true
+pre_event_seconds: 5
+post_event_seconds: 5
+clip_output_dir: ./event_clips
+debug_visualization:
+  enabled: false
+  output_dir: output/videos/debug
+  draw_detections: true
+  draw_tracks: true
+  draw_violations: true
+queue_db_path: /tmp/event_queue.db
+max_queue_size: 10000
+alarms:
+  periodic_interval_seconds: 4.0
+  pre_event_seconds: 0.5
+  post_event_seconds: 0.5
+  enabled: true
+tracker_max_age: 30
+tracker_min_hits: 3
+detection:
+  device: cpu
+  confidence_threshold: 0.5
+  object_model: models/yolov8n.pt
+  ppe_model: models/ppe_detector.pt
+  smoke_fire_model: models/smoke_fire.pt
+  key_point_det_model: models/key_point_detection.pt
+  vehicle_det_model: models/vehicle.pt
+  action_recognition_model: prithivMLmods/Human-Action-Recognition
+  enable_ppe: true
+  enable_vehicle: true
+  enable_smoke_fire: true
+  enable_action_recognition: true
+  vehicle_classes:
+  - forklift
+  - truck
+  - loader
+  - pallet_jack
+  default_ppe_required:
+  - Safety Vest
+  temporal_window: 10
+cameras:
+- camera_id: C-101
+  rtsp_url: /home/saikrishna/Desktop/work/video_surviellance/data/ppe/runway/openart-a8e64b9c7de2e3848f9d46b017c55db5-4b72618b-59c0-4018-bf82-844887eb0bf3_1778752043434_39718436.mp4
+  name: Loading Camera A
+  location: Reception Area
+  enabled: true
+  target_fps: 15
+  zonals:
+  - Reception Area
+  zones:
+  - default
+  calibration:
+    points:
+    - x: 0.5831873905429071
+      y: 0.7826740452278472
+    - x: 0.6987740805604203
+      y: 0.8373300539728087
+    - x: 0.6339754816112084
+      y: 0.9160347065655531
+    - x: 0.5157618213660246
+      y: 0.8526337364213978
+    param_x: 100
+    param_y: 40
+generated_runtime:
+  calibration:
+    distance_rules_enabled: true
+    calibrated_camera_ids:
+    - C-101
+    missing_camera_ids: []
+rules:
+  zones:
+  - id: default
+    name: Default
+    polygon:
+    - - 3
+      - 490
+    - - 1915
+      - 380
+    - - 1912
+      - 1060
+    - - 10
+      - 1068
+    type: restricted
+    ppe_required:
+    - Hardhat
+    - Safety Vest
+    vehicles_allowed:
+    - forklift
+  rules:
+  - id: hardhat_required_in_all_zones
+    name: Hardhat required in all zones
+    conditions:
+    - type: ppe_missing
+      parameters:
+        items:
+        - Hardhat
+    severity: medium
+    cooldown_seconds: 300
+    enabled: true
+  - id: safety_vest_required_in_all_zones
+    name: Safety Vest Required in all zones
+    conditions:
+    - type: ppe_missing
+      parameters:
+        items:
+        - Safety Vest
+    severity: high
+    cooldown_seconds: 300
+    enabled: true
+  - id: fire_and_smoke_alert
+    name: Fire and Smoke Alert
+    conditions:
+    - type: smoke_fire
+      parameters:
+        hazard_types:
+        - fire
+        - smoke
+        min_severity: low
+    severity: critical
+    cooldown_seconds: 300
+    enabled: true
+  - id: trip_or_falling
+    name: Trip or Falling
+    conditions:
+    - type: action_detected
+      parameters:
+        actions:
+        - falling
+    severity: medium
+    cooldown_seconds: 300
+    enabled: true
+  - id: running_alert
+    name: Running alert
+    conditions:
+    - type: action_detected
+      parameters:
+        actions:
+        - running
+    severity: medium
+    cooldown_seconds: 300
+    enabled: true
+  - id: proximity_alert
+    name: Proximity Alert
+    conditions:
+    - type: proximity
+      parameters:
+        vehicle_classes:
+        - forklift
+        distance_meters: 3
+    severity: high
+    cooldown_seconds: 300
+    enabled: true
+logging:
+  level: INFO
+  file: logs/edge_node.log
+  max_size_mb: 100
+  backup_count: 5

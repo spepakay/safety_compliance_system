@@ -87,7 +87,7 @@ class PPEDetector:
         logger.info(f"Loading PPE detector from {model_path}")
         self.model = self._load_model()
         logger.info(f"PPE detector loaded (default_required={self.default_required_ppe})")
-    
+    # @profile
     def _load_model(self):
         """Load PPE detection model"""
         if self.use_onnx:
@@ -116,7 +116,7 @@ class PPEDetector:
         except Exception as e:
             logger.warning(f"Failed to load ONNX model: {e}")
             return None
-    
+    # @profile
     def get_required_ppe(self,
                         zone_ids: Optional[List[str]] = None,
                         role: Optional[str] = None) -> Set[str]:
@@ -144,7 +144,7 @@ class PPEDetector:
                         required.update(config.role_overrides[role])
 
         return required
-    
+    # @profile
     def check_compliance(self,
                         frame: np.ndarray,
                         detections: List[Dict],
@@ -237,9 +237,31 @@ class PPEDetector:
                 continue
 
             # for each of the bounding box from the detections, check if it is inside the person bbox
+            # chandana
             x1, y1, x2, y2 = det['bbox']
-            if x1 < person_bbox[0] or x2 > person_bbox[2] or y1 < person_bbox[1] or y2 > person_bbox[3]:
+
+            dist_x1 = abs(x1 - person_bbox[0])
+            dist_x2 = abs(x2 - person_bbox[2])
+
+            dist_y1 = abs(y1 - person_bbox[1])
+            dist_y2 = abs(y2 - person_bbox[3])
+
+            x1_min, y1_min, x1_max, y1_max = det["bbox"]
+            x2_min, y2_min, x2_max, y2_max = person_bbox
+
+            intersection_check = True
+
+            # Check if there is no overlap
+            if x1_max < x2_min or x2_max < x1_min:
+                intersection_check = False
+            if y1_max < y2_min or y2_max < y1_min:
+                intersection_check = False
+            if intersection_check == False :
                 continue
+
+
+            # if x1 < person_bbox[0] or x2 > person_bbox[2] or y1 < person_bbox[1] or y2 > person_bbox[3]:
+            #     continue
 
             detected_ppe[det['class_name']] = det
 
@@ -247,7 +269,7 @@ class PPEDetector:
 
 
 
-    
+    # @profile
     def _detect_ppe_items(self, person_crop: np.ndarray) -> Dict:
         """
         Detect PPE items in person crop
@@ -268,7 +290,7 @@ class PPEDetector:
 
     def _detect_ppe_yolo(self, person_crop: np.ndarray) -> Dict:
         """Detect PPE using YOLO model"""
-        results = self.model(person_crop, verbose=False, conf=self.confidence_threshold)
+        results = self.model(person_crop, imgsz=1280, verbose=False, conf=self.confidence_threshold)
 
 
         detected_ppe = []

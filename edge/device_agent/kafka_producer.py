@@ -62,8 +62,7 @@ class KafkaEventProducer:
                     retries=retries,
                     max_in_flight_requests_per_connection=1,
                     client_id=client_id,
-                    request_timeout_ms=10000,
-                    delivery_timeout_ms=30000
+                    request_timeout_ms=30000
                 )
                 logger.info(f"Kafka producer initialized: topic={topic}, servers={bootstrap_servers}")
             except ImportError:
@@ -139,9 +138,7 @@ class KafkaEventProducer:
             return False
         
         try:
-            # Try to get metadata (this will fail if not connected)
-            metadata = self.producer.list_topics(timeout=5)
-            return True
+            return self.producer.bootstrap_connected()
         except Exception as e:
             logger.debug(f"Kafka connection check failed: {e}")
             return False

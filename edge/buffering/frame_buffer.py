@@ -140,6 +140,7 @@ class CircularFrameBuffer:
 
     def get_clip_frames(self,
                        event_timestamp: float,
+                       
                        pre_seconds: float = 5.0,
                        post_seconds: float = 5.0) -> List[BufferedFrame]:
         """
@@ -184,6 +185,18 @@ class CircularFrameBuffer:
             if abs(closest.timestamp - timestamp) <= tolerance:
                 return closest
             return None
+
+    def update_frame_metadata(self, timestamp: float, metadata: Dict[str, Any], tolerance: float = 0.15):
+        """
+        Merge metadata into the buffered frame closest to the given timestamp.
+        Used to attach detection results to frames after async processing.
+        """
+        with self._lock:
+            if not self._buffer:
+                return
+            closest = min(self._buffer, key=lambda f: abs(f.timestamp - timestamp))
+            if abs(closest.timestamp - timestamp) <= tolerance:
+                closest.metadata.update(metadata)
 
     def clear(self):
         """Clear the buffer"""
@@ -310,8 +323,14 @@ class MultiCameraFrameBuffer:
             with self._lock:
                 buffer = self._buffers.get(camera_id)
 
-        if buffer:
+        if buffer is not None:
             buffer.add_frame(frame, timestamp, frame_id, metadata)
+
+    def update_frame_metadata(self, camera_id: str, timestamp: float, metadata: Dict[str, Any], tolerance: float = 0.15):
+        """Merge metadata into the buffered frame closest to the given timestamp for a camera."""
+        buffer = self.get_buffer(camera_id)
+        if buffer is not None:
+            buffer.update_frame_metadata(timestamp, metadata, tolerance)
 
     def get_buffer(self, camera_id: str) -> Optional[CircularFrameBuffer]:
         """Get buffer for a specific camera"""

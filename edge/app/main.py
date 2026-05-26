@@ -11,6 +11,7 @@ import argparse
 from pathlib import Path
 from typing import Optional, Dict, Set, List
 from concurrent.futures import ThreadPoolExecutor
+# from concurrent.futures import ProcessPoolExecutor
 import threading
 import yaml
 
@@ -26,7 +27,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 
-# from profiling_utils import profile, init_csv  # assume file name
+from profiling_utils import profile, init_csv  # assume file name
 
 
 # Import FPS tracker components for use in _process_frame
@@ -46,10 +47,11 @@ class SafetyComplianceEdge:
     Orchestrates cameras, detection, rules, and event generation
     """
 
-    def __init__(self, config_path: str, debug: bool = False,
+    def __init__(self, config_path: str = None, debug: bool = False,
                  events_json_path: Optional[str] = None,
                  video_output_dir: Optional[str] = None,
-                 video_clip_duration: float = 1.0):
+                 video_clip_duration: float = 1.0,
+                 config: Optional[Dict] = None):
         """
         Initialize edge application
 
@@ -60,11 +62,21 @@ class SafetyComplianceEdge:
             video_output_dir: Optional directory for annotated event videos
         """
         self.config_path = config_path
-        self.config = self._load_config(config_path)
+        # Accept a pre-built config dict directly, avoiding repeated disk reads
+        if config is not None:
+            self.config = config
+        elif config_path is not None:
+            self.config = self._load_config(config_path)
+        else:
+            raise ValueError("Either config or config_path must be provided")
         self.debug_mode = debug
         self.events_json_path = events_json_path
-        self.video_output_dir = video_output_dir
-        self.video_clip_duration = video_clip_duration  # Duration in seconds for video clips
+        self.video_output_dir = video_output_dir or self.config.get('clip_output_dir')
+        self.video_clip_duration = video_clip_duration
+        self._clip_last_written: Dict[str, float] = {}   # camera+rule -> last clip epoch
+        self._clip_cooldown_seconds: float = float(
+            self.config.get('clip_cooldown_seconds', 120)
+        )
 
         # Components (initialized lazily)
         self.camera_manager = None
@@ -75,15 +87,31 @@ class SafetyComplianceEdge:
         self.vehicle_detector = None
         self.smoke_fire_detector = None
         self.tracker = None
-        self.zone_manager = None
-        self.schedule_manager = None
-        self.proximity_detector = None
-        self.rule_engine = None
+        self.schedule_manager = None        # shared — stateless across cameras
+        # Per-camera rule/zone runtime. Tracker IDs are NOT unique across
+        # cameras, so each camera needs its own zone manager, proximity
+        # detector and rule engine — otherwise cooldowns and temporal
+        # smoothing from one camera leak into another. See _get_camera_runtime.
+        self.zone_managers = {}      # camera_id -> ZoneManager
+        self.rule_engines = {}       # camera_id -> RuleEngine
+        self._runtime_lock = threading.Lock()
+        self._zones_config = []      # raw zone defs from config
+        self._rules_template = []    # shared Rule objects, reused by every engine
+        self._distance_estimator = None   # kept only as a shared DistanceEstimator fallback
+        self._distance_rules_enabled = True
+        self._pixels_per_meter = 50
+        # Per-camera calibration: populated from config, consumed by _ensure_calibrator.
+        self._calibration_configs = {}    # camera_id -> {points, param_x, param_y}
+        self._calibrated_cameras = set()  # cameras whose calibrator has been attached
         self.event_buffer = None
         self.upload_queue = None
         self.connectivity_monitor = None
         self.kafka_producer = None
+        self.minio_uploader = None
+        self.mongo_writer = None
+        self.redis_publisher = None
         self.alarm_scheduler = None
+        self.action_recognition = None
         
         # Pipeline type
         self.pipeline_type = None  # 'safety' or 'food_inspection'
@@ -98,9 +126,10 @@ class SafetyComplianceEdge:
         self._running = False
         self._frame_count = 0
         self._start_time = None
+        self._stopping_cameras: Set[str] = set()  # cameras mid-removal; drop their frames
 
-        # Track IDs for cleanup
-        self._active_track_ids: Set[int] = set()
+        # Per-camera active track IDs — keyed by camera_id so cleanup is camera-scoped
+        self._active_track_ids: Dict[str, Set[int]] = {}
 
         # FPS tracking
         self.fps_tracker = None
@@ -132,6 +161,17 @@ class SafetyComplianceEdge:
         self._debug_frame_queue = {}  # Per-camera frame queues to ensure ordered writing
         self._debug_frame_counters = {}  # Per-camera frame counters
 
+        # --- Metrics tracking for companion JSON file ---
+        # PPE compliance: track_id -> set of detected PPE items (populated during frame processing)
+        self._metrics_ppe_per_track: Dict[int, Set[str]] = {}  # track_id -> set of detected ppe class names
+        self._metrics_ppe_lock = threading.Lock()
+        # Recent alerts: list of unique (track_id, rule_id) -> alert dict (logged only once)
+        self._metrics_alerts: List[Dict] = []
+        self._metrics_seen_violations: Set = set()  # (track_id, rule_id) to deduplicate
+        self._metrics_alerts_lock = threading.Lock()
+        # Per-camera video path tracking (for knowing which .json to write alongside the video)
+        self._metrics_video_paths: Dict[str, str] = {}  # camera_id -> video_path str
+
         # Setup debug logging if enabled
         if self.debug_mode:
             logging.getLogger().setLevel(logging.DEBUG)
@@ -154,7 +194,7 @@ class SafetyComplianceEdge:
         if self.video_output_dir:
             from pathlib import Path
             Path(self.video_output_dir).mkdir(parents=True, exist_ok=True)
-            logger.info(f"Video output directory: {self.video_output_dir}")
+            logger.info(f"Vo output directory: {self.video_output_dir}")
 
         # Setup debug visualization video output directory (full-length videos)
         if self.debug_video_enabled:
@@ -177,13 +217,16 @@ class SafetyComplianceEdge:
                 json.dump([], f)
             logger.info(f"Events JSON export enabled: {self.events_json_path}")
 
-        logger.info(f"SafetyComplianceEdge initialized with config: {config_path}")
-        # init_csv()
+        if config_path:
+            logger.info(f"SafetyComplianceEdge initialized with config: {config_path}")
+        else:
+            logger.info("SafetyComplianceEdge initialized with in-memory config dict")
+        init_csv()
     def _load_config(self, config_path: str) -> Dict:
         """Load configuration from YAML file"""
         with open(config_path, 'r') as f:
             return yaml.safe_load(f)
-    
+    # @profile
     def initialize(self):
         """Initialize all components"""
         logger.info("Initializing components...")
@@ -197,6 +240,7 @@ class SafetyComplianceEdge:
         from edge.detectors.ppe_detector import PPEDetector
         from edge.detectors.vehicle_detector import VehicleDetector
         from edge.detectors.smoke_fire_detector import SmokeFireDetector
+        from edge.detectors.action_recognition_detector import ActionRecognitionDetector
         from edge.tracking.bytetrack import MultiObjectTracker
         from edge.rules.zone_rules import ZoneManager
         from edge.rules.schedule_rules import ScheduleManager
@@ -207,6 +251,7 @@ class SafetyComplianceEdge:
         from edge.device_agent.kafka_producer import KafkaEventProducer
         from edge.utils.fps_tracker import FPSTracker, ProcessingStage
         from edge.rules.alarm_scheduler import AlarmScheduler
+        
 
         # Determine pipeline type
         pipeline_config = self.config.get('pipeline', {})
@@ -264,6 +309,19 @@ class SafetyComplianceEdge:
             # Cache the config
             self._camera_config_cache[camera.camera_id] = camera
 
+        # Store per-camera calibration data from the backend-generated config.
+        # Each entry is {points: [{x,y},...], param_x: int (cm), param_y: int (cm)}.
+        # _ensure_calibrator() converts these to pixel coords on the first frame.
+        self._calibration_configs = {}
+        for cam_config in cameras_config:
+            cam_id = cam_config.get('camera_id', '')
+            if cam_id and cam_config.get('calibration'):
+                self._calibration_configs[cam_id] = cam_config['calibration']
+        logger.info(
+            f"Calibration configs loaded for {len(self._calibration_configs)} "
+            f"of {len(cameras_config)} camera(s): {list(self._calibration_configs.keys())}"
+        )
+
         # Initialize pipeline-specific components
         device = detection_config.get('device', 'cpu')
         
@@ -278,62 +336,50 @@ class SafetyComplianceEdge:
             min_hits=self.config.get('tracker_min_hits', 3)
         )
 
-        # Initialize rule components
-        self.zone_manager = ZoneManager()
+        # Initialize shared rule components.
+        # ScheduleManager is stateless across cameras, so it is shared. Zone
+        # managers, proximity detectors and rule engines are built PER CAMERA
+        # (see _get_camera_runtime) because tracker IDs are not unique across
+        # cameras — a shared engine would let one camera's cooldowns and
+        # temporal smoothing leak into another's.
         self.schedule_manager = ScheduleManager()
 
-        # Distance estimator (will be configured per camera)
-        distance_estimator = DistanceEstimator()
-        self.proximity_detector = ProximityDetector(
-            distance_estimator=distance_estimator,
-            default_pixels_per_meter=self.config.get('pixels_per_meter', 50)
-        )
-
-        # Load zones from config
-        zones_config = rules_config.get('zones', [])
-        for zone_data in zones_config:
-            from edge.rules.zone_rules import Zone, ZoneType
-            zone = Zone(
-                id=zone_data['id'],
-                name=zone_data['name'],
-                polygon=[tuple(p) for p in zone_data['polygon']],
-                zone_type=ZoneType(zone_data.get('type', 'restricted')),
-                ppe_required=zone_data.get('ppe_required', []),
-                vehicles_allowed=zone_data.get('vehicles_allowed', [])
+        # Distance estimator (shared — stateless calibration helper).
+        # The ProximityDetector that wraps it IS per-camera, because it keeps
+        # distance-smoothing history keyed by (person_id, vehicle_id).
+        self._distance_estimator = DistanceEstimator()
+        self._pixels_per_meter = self.config.get('pixels_per_meter', 50)
+        runtime_calibration = self.config.get('generated_runtime', {}).get('calibration', {})
+        self._distance_rules_enabled = bool(runtime_calibration.get('distance_rules_enabled', True))
+        if not self._distance_rules_enabled:
+            missing_ids = runtime_calibration.get('missing_camera_ids', [])
+            logger.warning(
+                "Distance-based rules disabled due to missing camera calibration: %s",
+                ", ".join(missing_ids) if missing_ids else "unknown"
             )
-            self.zone_manager.add_zone(zone)
 
-        # Initialize rule engine
-        self.rule_engine = RuleEngine(
-            zone_manager=self.zone_manager,
-            schedule_manager=self.schedule_manager,
-            proximity_detector=self.proximity_detector
-        )
+        # Store raw zone definitions. Each camera's ZoneManager is built from
+        # only the zones it owns — CameraConfig.zones_enabled holds the slugs.
+        self._zones_config = rules_config.get('zones', [])
 
-        # Load rules from config
-        for rule_data in rules_config.get('rules', []):
-            from edge.rules.rule_engine import Rule, RuleCondition, ConditionType, RuleSeverity
-            conditions = [
-                RuleCondition(
-                    type=ConditionType(c['type']),
-                    parameters=c.get('parameters', {})
-                )
-                for c in rule_data.get('conditions', [])
-            ]
-            rule = Rule(
-                id=rule_data['id'],
-                name=rule_data['name'],
-                conditions=conditions,
-                severity=RuleSeverity(rule_data.get('severity', 'medium')),
-                zone_ids=rule_data.get('zone_ids', []),
-                cooldown_seconds=rule_data.get('cooldown_seconds', 300),
-                enabled=rule_data.get('enabled', True)
-            )
-            self.rule_engine.add_rule(rule)
+        # Build the shared rule template once. Rule objects are immutable
+        # config and are reused by every per-camera RuleEngine; only the
+        # engine's cooldown + smoothing state is per-camera.
+        # Uses _rule_from_data so cold init and refresh_config produce
+        # identical Rule objects (per-rule zone_ids, not the "all zones"
+        # union — see _rule_from_data docstring for why).
+        self._rules_template = [
+            self._rule_from_data(rule_data)
+            for rule_data in rules_config.get('rules', [])
+        ]
+
+        # Pre-build the zone manager + rule engine for every configured camera.
+        for camera_id in list(self._camera_config_cache.keys()):
+            self._get_camera_runtime(camera_id)
 
         # Initialize event buffer
         video_encoder = VideoEncoder(
-            output_dir=self.config.get('clip_output_dir', '/tmp/event_clips')
+            output_dir=self.config.get('clip_output_dir', './event_clips')
         )
         self.event_buffer = EventBuffer(
             frame_buffer=self.frame_buffer,
@@ -342,6 +388,8 @@ class SafetyComplianceEdge:
             post_event_seconds=self.config.get('post_event_seconds', 5),
             enable_video_clips=self.config.get('enable_video_clips', True)
         )
+        if self.video_output_dir:
+            self.event_buffer.on_clip_ready = self._handle_clip_ready
 
         # Initialize Kafka producer if enabled
         kafka_config = self.config.get('kafka', {})
@@ -363,6 +411,61 @@ class SafetyComplianceEdge:
         else:
             logger.info("Kafka disabled in config. Using HTTP for event uploads.")
             self.kafka_producer = None
+
+        # Initialize MinIO uploader
+        minio_config = self.config.get('minio', {})
+        if minio_config.get('enabled', False):
+            try:
+                from edge.device_agent.minio_uploader import MinIOUploader
+                self.minio_uploader = MinIOUploader(
+                    endpoint=minio_config.get('endpoint', 'localhost:9000'),
+                    access_key=minio_config.get('access_key', 'minioadmin'),
+                    secret_key=minio_config.get('secret_key', 'minioadmin'),
+                    bucket_snapshots=minio_config.get('bucket_snapshots', 'snapshots'),
+                    bucket_clips=minio_config.get('bucket_clips', 'video-clips'),
+                    secure=minio_config.get('secure', False),
+                )
+                logger.info("MinIO uploader initialized")
+            except Exception as e:
+                logger.warning(f"Failed to initialize MinIO uploader: {e}. Snapshots will not be uploaded.")
+                self.minio_uploader = None
+        else:
+            logger.info("MinIO disabled in config.")
+            self.minio_uploader = None
+
+        # Initialize MongoDB writer
+        mongo_config = self.config.get('mongodb', {})
+        if mongo_config.get('enabled', False):
+            try:
+                from edge.device_agent.mongo_writer import MongoWriter
+                self.mongo_writer = MongoWriter(
+                    uri=mongo_config.get('uri', 'mongodb://localhost:27017/'),
+                    database=mongo_config.get('database', 'warehouse_safety'),
+                )
+                logger.info("MongoDB writer initialized")
+            except Exception as e:
+                logger.warning(f"Failed to initialize MongoDB writer: {e}. Events will not be written to MongoDB.")
+                self.mongo_writer = None
+        else:
+            logger.info("MongoDB disabled in config.")
+            self.mongo_writer = None
+
+        # Initialize Redis alert publisher
+        redis_config = self.config.get('redis', {})
+        if redis_config.get('enabled', False):
+            try:
+                from edge.device_agent.redis_client import RedisAlertPublisher
+                self.redis_publisher = RedisAlertPublisher(
+                    url=redis_config.get('url', 'redis://localhost:6379'),
+                    channel=redis_config.get('alerts_channel', 'safety_alerts'),
+                )
+                logger.info("Redis alert publisher initialized")
+            except Exception as e:
+                logger.warning(f"Failed to initialize Redis publisher: {e}. Real-time alerts will be disabled.")
+                self.redis_publisher = None
+        else:
+            logger.info("Redis disabled in config.")
+            self.redis_publisher = None
 
         # Initialize store-and-forward queue
         self.upload_queue = StoreAndForwardQueue(
@@ -407,7 +510,310 @@ class SafetyComplianceEdge:
             self.alarm_scheduler = None
 
         logger.info("All components initialized")
-    
+
+    # ── Per-camera rule/zone runtime ──────────────────────────────────────────
+
+    def _build_zone_manager(self, camera_id: str, zone_slugs: list):
+        """Build a ZoneManager holding only the zones that belong to one camera.
+
+        zone_slugs are the drawn-polygon zone slugs from CameraConfig.zones_enabled
+        (config key ``cameras[].zones``). When empty, the camera gets every zone
+        as a safe fallback.
+        """
+        from edge.rules.zone_rules import ZoneManager, Zone, ZoneType
+        zm = ZoneManager()
+        wanted = set(zone_slugs or [])
+        for zone_data in self._zones_config:
+            if wanted and zone_data['id'] not in wanted:
+                continue
+            zm.add_zone(Zone(
+                id=zone_data['id'],
+                name=zone_data['name'],
+                polygon=[tuple(p) for p in zone_data.get('polygon', [])],
+                zone_type=ZoneType(zone_data.get('type', 'restricted')),
+                ppe_required=zone_data.get('ppe_required', []),
+                vehicles_allowed=zone_data.get('vehicles_allowed', [])
+            ))
+        if wanted and not zm.zones:
+            logger.warning(
+                f"[RUNTIME] Camera '{camera_id}' lists zones {sorted(wanted)} but none "
+                f"matched the configured zone definitions — camera has no zones."
+            )
+        return zm
+
+    def _build_rule_engine(self, zone_manager):
+        """Build a RuleEngine with its own cooldown + temporal-smoothing state.
+
+        Each camera gets its own ProximityDetector AND its own DistanceEstimator
+        so that (a) distance-smoothing history never crosses cameras and (b) the
+        calibrator can be swapped in per-camera once the first frame arrives.
+        """
+        from edge.rules.rule_engine import RuleEngine
+        proximity_detector = None
+        if self._distance_rules_enabled:
+            from edge.rules.proximity_rules import ProximityDetector
+            from edge.calibration.homography import DistanceEstimator
+            distance_estimator = DistanceEstimator()
+            distance_estimator.default_pixels_per_meter = self._pixels_per_meter
+            proximity_detector = ProximityDetector(
+                distance_estimator=distance_estimator,
+                default_pixels_per_meter=self._pixels_per_meter
+            )
+        engine = RuleEngine(
+            zone_manager=zone_manager,
+            schedule_manager=self.schedule_manager,
+            proximity_detector=proximity_detector
+        )
+        # add_rule() — not the constructor — is what creates each rule's
+        # temporal smoother and registers its cooldown, so call it per rule.
+        for rule in self._rules_template:
+            engine.add_rule(rule)
+        return engine
+
+    def _get_camera_runtime(self, camera_id: str):
+        """Return ``(zone_manager, rule_engine)`` for a camera, building lazily.
+
+        Each camera gets isolated zone + rule state: tracker IDs are not unique
+        across cameras, so a shared RuleEngine would let one camera's cooldowns
+        and temporal smoothing leak into another's.
+        """
+        engine = self.rule_engines.get(camera_id)
+        if engine is not None:
+            return self.zone_managers[camera_id], engine
+
+        with self._runtime_lock:
+            engine = self.rule_engines.get(camera_id)
+            if engine is None:
+                cam_cfg = self._camera_config_cache.get(camera_id)
+                zone_slugs = list(getattr(cam_cfg, 'zones_enabled', []) or []) if cam_cfg else []
+                zone_manager = self._build_zone_manager(camera_id, zone_slugs)
+                engine = self._build_rule_engine(zone_manager)
+                self.zone_managers[camera_id] = zone_manager
+                self.rule_engines[camera_id] = engine
+                logger.info(
+                    f"[RUNTIME] Built per-camera rule runtime for '{camera_id}': "
+                    f"{len(zone_manager.zones)} zone(s), {len(engine.rules)} rule(s)"
+                )
+            else:
+                zone_manager = self.zone_managers[camera_id]
+        return zone_manager, engine
+
+    def _drop_camera_runtime(self, camera_id: str):
+        """Discard a camera's zone manager + rule engine (and its cooldown state).
+
+        Called on camera removal so a later re-add starts with fresh state.
+        """
+        with self._runtime_lock:
+            self.zone_managers.pop(camera_id, None)
+            self.rule_engines.pop(camera_id, None)
+        self._calibrated_cameras.discard(camera_id)
+
+    @staticmethod
+    def _rule_from_data(rule_data: dict):
+        """Build a Rule object from a config dict entry.
+
+        Uses the rule's OWN ``zone_ids`` from the config rather than the
+        global "all zones in this config" union. This matters when
+        ``refresh_config`` merges multiple PAs of the same pipeline_type:
+        each rule must stay scoped to its own zones so PA1's rules don't
+        start firing inside PA2's zones (or vice versa).
+
+        An empty ``zone_ids`` means "applies everywhere" — the rule engine's
+        ``_check_*_condition`` methods skip the zone filter in that case.
+        """
+        from edge.rules.rule_engine import Rule, RuleCondition, ConditionType, RuleSeverity
+        conditions = [
+            RuleCondition(
+                type=ConditionType(c['type']),
+                parameters=c.get('parameters', {})
+            )
+            for c in rule_data.get('conditions', [])
+        ]
+        return Rule(
+            id=rule_data['id'],
+            name=rule_data['name'],
+            conditions=conditions,
+            severity=RuleSeverity(rule_data.get('severity', 'medium')),
+            zone_ids=list(rule_data.get('zone_ids', [])),
+            cooldown_seconds=rule_data.get('cooldown_seconds', 300),
+            enabled=rule_data.get('enabled', True),
+        )
+
+    def refresh_config(self, new_config: Dict):
+        """Merge a new pipeline config into the running edge in place.
+
+        Why merge (vs overwrite): /pipeline/initialize fires on every Start.
+        If two different PAs of the same pipeline_type run in parallel,
+        overwriting ``_zones_config`` with PA2's zones would wipe PA1's
+        zones — and Camera 1's per-camera ZoneManager would silently
+        become empty on its next rebuild, so its zoned rules would stop
+        firing. Merging keeps both PAs' zones/rules alive simultaneously.
+
+        Per-camera runtimes are dropped ONLY for cameras present in the
+        incoming config's ``cameras`` list — i.e. the cameras being
+        added or restarted. Cameras still streaming under another PA keep
+        their runtime (and their cooldown + temporal-smoothing history).
+        """
+        rules_config = new_config.get('rules', {})
+        cameras_config = new_config.get('cameras', [])
+        runtime_calibration = new_config.get('generated_runtime', {}).get('calibration', {})
+
+        new_zones = rules_config.get('zones', [])
+        new_rules = rules_config.get('rules', [])
+        new_calibrations = {
+            cc['camera_id']: cc['calibration']
+            for cc in cameras_config
+            if cc.get('camera_id') and cc.get('calibration')
+        }
+        incoming_camera_ids = {
+            cc['camera_id'] for cc in cameras_config if cc.get('camera_id')
+        }
+
+        with self._runtime_lock:
+            # Latest PA's top-level settings (backend_url, debug flags, etc.)
+            # win. The authoritative zones/rules/calibration state lives in
+            # the dedicated attributes below, not in self.config.
+            self.config = new_config
+
+            # Merge zones by slug. New polygon definition wins on conflict
+            # so updated zone shapes take effect on the next rebuild.
+            zones_by_id = {z['id']: z for z in self._zones_config}
+            for z in new_zones:
+                zones_by_id[z['id']] = z
+            self._zones_config = list(zones_by_id.values())
+
+            # Merge rules by id. New definition wins on conflict so edits
+            # to an existing rule (severity, cooldown, conditions) take effect.
+            rules_by_id = {r.id: r for r in self._rules_template}
+            for rd in new_rules:
+                rules_by_id[rd['id']] = self._rule_from_data(rd)
+            self._rules_template = list(rules_by_id.values())
+
+            # Per-camera calibration is keyed by camera_id, so simple merge.
+            self._calibration_configs.update(new_calibrations)
+
+            # Distance rules are global per pipeline instance. Use OR so
+            # once any PA enables them they stay on — cameras without
+            # calibration simply won't fire proximity rules.
+            new_distance_enabled = bool(
+                runtime_calibration.get('distance_rules_enabled', True)
+            )
+            self._distance_rules_enabled = (
+                self._distance_rules_enabled or new_distance_enabled
+            )
+            self._pixels_per_meter = new_config.get(
+                'pixels_per_meter', self._pixels_per_meter
+            )
+
+            # Drop per-camera runtimes ONLY for the cameras in this refresh.
+            # Cameras still running under a different PA keep theirs and so
+            # do not lose cooldown / smoothing state on an unrelated Start.
+            for cam_id in incoming_camera_ids:
+                self.zone_managers.pop(cam_id, None)
+                self.rule_engines.pop(cam_id, None)
+                self._calibrated_cameras.discard(cam_id)
+
+        logger.info(
+            f"[REFRESH] Merged: {len(self._zones_config)} zone(s), "
+            f"{len(self._rules_template)} rule(s), "
+            f"{len(self._calibration_configs)} calibrated camera(s), "
+            f"distance_rules_enabled={self._distance_rules_enabled}; "
+            f"runtimes dropped for {len(incoming_camera_ids)} incoming camera(s)"
+        )
+
+    def _ensure_calibrator(self, camera_id: str, frame_size: tuple):
+        """Build and attach a GroundPlaneCalibrator for a camera on its first frame.
+
+        This is a no-op after the first successful build. Calibration points are
+        stored as normalized 0-1 coordinates in the config; we multiply by the
+        actual frame_size here because the homography needs real pixel positions.
+
+        World coordinates are assigned from the UI point layout:
+          Point 0 (L-start): (0,        0       ) metres
+          Point 1 (L-end):   (length_m, 0       ) metres
+          Point 2 (W-end):   (length_m, width_m ) metres
+          Point 3 (W-start): (0,        width_m ) metres
+        where length_m = param_x / 100 and width_m = param_y / 100.
+        """
+        if camera_id in self._calibrated_cameras:
+            return
+
+        cal = self._calibration_configs.get(camera_id)
+        if not cal:
+            return
+
+        points_norm = cal.get('points', [])
+        param_x_cm  = cal.get('param_x')
+        param_y_cm  = cal.get('param_y')
+
+        if len(points_norm) < 4 or not param_x_cm or not param_y_cm:
+            logger.warning(
+                f"[CALIBRATION] Camera '{camera_id}': incomplete calibration data "
+                f"(points={len(points_norm)}, param_x={param_x_cm}, param_y={param_y_cm}) — skipping"
+            )
+            return
+
+        frame_w, frame_h = frame_size
+        length_m = param_x_cm / 100.0
+        width_m  = param_y_cm / 100.0
+
+        # World corners that correspond to the four UI points in order
+        world_coords = [
+            (0.0,      0.0),
+            (length_m, 0.0),
+            (length_m, width_m),
+            (0.0,      width_m),
+        ]
+
+        try:
+            from edge.calibration.homography import GroundPlaneCalibrator, CalibrationPoint
+
+            cal_points = [
+                CalibrationPoint(
+                    image_x=float(pt['x']) * frame_w,
+                    image_y=float(pt['y']) * frame_h,
+                    world_x=wx,
+                    world_y=wy,
+                    label=f'point_{i}'
+                )
+                for i, (pt, (wx, wy)) in enumerate(zip(points_norm, world_coords))
+            ]
+
+            calibrator = GroundPlaneCalibrator(
+                camera_id=camera_id,
+                calibration_points=cal_points
+            )
+
+            if calibrator.config.homography_matrix is None:
+                logger.warning(
+                    f"[CALIBRATION] Camera '{camera_id}': cv2.findHomography failed "
+                    f"— will use pixel-fallback distance"
+                )
+                return
+
+            # Attach the calibrator to this camera's per-camera DistanceEstimator
+            engine = self.rule_engines.get(camera_id)
+            if engine and engine.proximity_detector and engine.proximity_detector.distance_estimator:
+                engine.proximity_detector.distance_estimator.set_calibrator(calibrator)
+                logger.info(
+                    f"[CALIBRATION] Camera '{camera_id}': calibrator attached — "
+                    f"confidence={calibrator.config.confidence:.2f}, "
+                    f"px/m={calibrator.config.pixels_per_meter:.1f}, "
+                    f"frame={frame_w}x{frame_h}"
+                )
+            else:
+                logger.warning(
+                    f"[CALIBRATION] Camera '{camera_id}': rule engine or proximity "
+                    f"detector not ready — calibrator not attached"
+                )
+                return
+
+            self._calibrated_cameras.add(camera_id)
+
+        except Exception:
+            logger.exception(f"[CALIBRATION] Camera '{camera_id}': failed to build calibrator")
+
+    # @profile
     def _initialize_safety_pipeline(self, device: str, detection_config: dict):
         """Initialize safety compliance pipeline components"""
         logger.info("Initializing Safety Compliance Pipeline...")
@@ -416,9 +822,10 @@ class SafetyComplianceEdge:
         from edge.detectors.ppe_detector import PPEDetector
         from edge.detectors.vehicle_detector import VehicleDetector
         from edge.detectors.smoke_fire_detector import SmokeFireDetector
+        from edge.detectors.action_recognition_detector import ActionRecognitionDetector
         
         self.object_detector = ObjectDetector(
-            model_path=detection_config.get('object_model', 'yolov8n.pt'),
+            model_path=detection_config.get('key_point_det_model', 'yolov8n.pt'),
             device=device,
             confidence_threshold=detection_config.get('confidence_threshold', 0.5)
         )
@@ -427,11 +834,13 @@ class SafetyComplianceEdge:
             self.ppe_detector = PPEDetector(
                 model_path=detection_config.get('ppe_model', 'models/ppe_detector.pt'),
                 device=device,
-                default_required_ppe=detection_config.get('default_ppe_required', ['hardhat', 'vest'])
+                default_required_ppe=detection_config.get('default_ppe_required', ['hardhat', 'vest']), 
+                confidence_threshold=detection_config.get('confidence_threshold', 0.6)
             )
 
         if detection_config.get('enable_vehicle', True):
             self.vehicle_detector = VehicleDetector(
+                model_path=detection_config.get('vehicle_det_model', 'models/ppe_detector.pt'),
                 device=device,
                 enabled_classes=detection_config.get('vehicle_classes', ['forklift', 'truck'])
             )
@@ -440,11 +849,18 @@ class SafetyComplianceEdge:
             self.smoke_fire_detector = SmokeFireDetector(
                 model_path=detection_config.get('smoke_fire_model', 'models/smoke_fire.pt'),
                 device=device,
-                temporal_window=detection_config.get('temporal_window', 10)
+                temporal_window=detection_config.get('temporal_window', 10), 
+                confidence_threshold=detection_config.get('smoke_fire_conf_threshold', 0.7)
+            )
+        
+        if detection_config.get('enable_action_recognition', True) :
+            self.action_recognition = ActionRecognitionDetector(
+                model_path=detection_config.get('action_recognition_model', 'models/action_recognition.pt'),
+                confidence_threshold=detection_config.get('action_recognition_conf_threshold', 0.6)
             )
         
         logger.info("Safety Compliance Pipeline initialized")
-    
+    # @profile
     def _initialize_food_inspection_pipeline(self, device: str, detection_config: dict):
         """Initialize food inspection pipeline components"""
         logger.info("Initializing Food Inspection Pipeline...")
@@ -487,7 +903,7 @@ class SafetyComplianceEdge:
             logger.info("Hand tracker initialized")
         
         logger.info("Food Inspection Pipeline initialized")
-    
+    # @profile
     def _on_frame(self, camera_id: str, frame, timestamp: float):
         """
         Callback for new frames from camera manager
@@ -497,6 +913,9 @@ class SafetyComplianceEdge:
             frame: Frame data
             timestamp: Frame timestamp
         """
+        if camera_id in self._stopping_cameras:
+            return
+
         callback_start = time.time()
         # Use a separate counter for callbacks to avoid confusion with processing counter
         if not hasattr(self, '_callback_count'):
@@ -565,14 +984,14 @@ class SafetyComplianceEdge:
 
         except Exception as e:
             logger.error(f"[CALLBACK] Error processing frame from {camera_id}: {e}", exc_info=True)
-    
+    # @profile
     def _process_frame(self, camera_id: str, frame, timestamp: float):
         """Process a single frame through the detection pipeline"""
         if self.pipeline_type == 'food_inspection':
             self._process_frame_food_inspection(camera_id, frame, timestamp)
         else:
             self._process_frame_safety(camera_id, frame, timestamp)
-    
+    # @profile
     def _process_frame_safety(self, camera_id: str, frame, timestamp: float):
         """Process frame for safety compliance pipeline (original implementation)"""
         process_start = time.time()
@@ -633,6 +1052,19 @@ class SafetyComplianceEdge:
                 logger.error(f"[PROCESS] Frame {frame_num}: STEP 3 FAILED - frame size error: {e}", exc_info=True)
                 raise
 
+            # Skip processing if this camera is being stopped — it may have been
+            # submitted to the executor before stop_camera ran, and rebuilding its
+            # runtime here would undo the cleanup done by _drop_camera_runtime.
+            if camera_id in self._stopping_cameras:
+                return
+
+            # Resolve this camera's isolated zone manager + rule engine so its
+            # zones, cooldowns and temporal smoothing never mix with other cameras.
+            zone_manager, rule_engine = self._get_camera_runtime(camera_id)
+            # Build and attach the GroundPlaneCalibrator on the first frame once
+            # frame_size is known. No-op on every subsequent frame.
+            self._ensure_calibrator(camera_id, frame_size)
+
             # Run object detection with timeout protection
             detection_start = time.time()
             if self.debug_mode:
@@ -641,10 +1073,11 @@ class SafetyComplianceEdge:
                 with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.OBJECT_DETECTION, frame_token):
 
                     # person detection model
-                    # detections = self.object_detector.detect(frame)
+                    detections = self.object_detector.detect(frame)
+
 
                     # ppe_detection model on the frame level. PPE detection has persons
-                    detections = self.ppe_detector._detect_ppe_items(frame)
+                    # detections = self.ppe_detector._detect_ppe_items(frame)
 
 
                 detection_time = time.time() - detection_start
@@ -656,21 +1089,44 @@ class SafetyComplianceEdge:
                 detections = []
                 raise  # Re-raise to be caught by outer try-except
 
+            if self.vehicle_detector:
+                if self.debug_mode:
+                    logger.info(f"[PROCESS] Frame {frame_num}: STEP 7 - Running vehicle detection...")
+                try:
+                    with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.VEHICLE_DETECTION, frame_token):
+                        # vehicles = self.vehicle_detector.detect_from_object_detections(detections)
+                        vehicle_detection = self.vehicle_detector.detect(frame)
+                        # vehicles = self.vehicle_detector.detect_from_object_detections(vehicle_detection)
+
+                    if self.debug_mode:
+                        logger.info(f"[PROCESS] Frame {frame_num}: STEP 7 DONE - Found {len(vehicle_detection)} vehicles")
+                except Exception as e:
+                    logger.error(f"[PROCESS] Frame {frame_num}: STEP 7 FAILED - Vehicle detection error: {e}", exc_info=True)
+                    vehicles = []
+                    vehicle_detection = []
+
+            if vehicle_detection :
+                for det in vehicle_detection :
+                    detections.append(det)
+            
             # Update tracker
             tracked_objects = []
-            if detections:
+            if detections :
+
                 import numpy as np
                 tracking_start = time.time()
                 
-                # give only person detections to tracker
-                person_detections = [det for det in detections if det['class_name'] == 'Person']    
+                # give only person and vehicle detections to tracker
+                person_vehicle_detections = [det for det in detections if det['class_name'].lower() == 'person' or det['class_name'] == 'forklift']  
+                # vehicle_detecs = [det for det in vehicle_detection if det['class_name'] == 'forklift']
+
 
                 if self.debug_mode:
                     logger.info(f"[PROCESS] Frame {frame_num}: STEP 5 - Updating tracker with {len(detections)} detections...")
                 try:
                     with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.TRACKING, frame_token):
                         # MulfortiObjectTracker.update() expects list of dicts and returns list of dicts
-                        tracked_objects = self.tracker.update(person_detections, camera_id=camera_id)
+                        tracked_objects = self.tracker.update(person_vehicle_detections,  camera_id=camera_id)
                     tracking_time = time.time() - tracking_start
                     if self.debug_mode:
                         logger.info(f"[PROCESS] Frame {frame_num}: STEP 5 DONE - Tracking completed in {tracking_time:.3f}s - {len(tracked_objects)} tracked objects")
@@ -688,8 +1144,8 @@ class SafetyComplianceEdge:
                     for det in detections:
 
                         # track only the persons as of now
-                        if det['class_name'] != 'Person':
-                            continue    
+                        if det['class_name'] != 'person' and det['class_name'] != 'forklift':
+                            continue
 
                         det_bbox = det['bbox']
                         # Find matching tracked object by bbox proximity
@@ -710,8 +1166,9 @@ class SafetyComplianceEdge:
                     if self.debug_mode:
                         logger.info(f"[PROCESS] Frame {frame_num}: Matched detections to tracked objects")
 
-            # Update active track IDs
-            self._active_track_ids = set(d.get('track_id', -1) for d in detections if d.get('track_id', -1) > 0)
+            # Update active track IDs for this camera
+            self._active_track_ids[camera_id] = set(d.get('track_id', -1) for d in detections if d.get('track_id', -1) > 0)
+
 
             # Filter persons and vehicles
             if self.debug_mode:
@@ -721,17 +1178,7 @@ class SafetyComplianceEdge:
             if self.debug_mode:
                 logger.info(f"[PROCESS] Frame {frame_num}: STEP 6 DONE - Found {len(persons)} persons")
 
-            if self.vehicle_detector:
-                if self.debug_mode:
-                    logger.info(f"[PROCESS] Frame {frame_num}: STEP 7 - Running vehicle detection...")
-                try:
-                    with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.VEHICLE_DETECTION, frame_token):
-                        vehicles = self.vehicle_detector.detect_from_object_detections(detections)
-                    if self.debug_mode:
-                        logger.info(f"[PROCESS] Frame {frame_num}: STEP 7 DONE - Found {len(vehicles)} vehicles")
-                except Exception as e:
-                    logger.error(f"[PROCESS] Frame {frame_num}: STEP 7 FAILED - Vehicle detection error: {e}", exc_info=True)
-                    vehicles = []
+            
 
             # Run PPE detection on persons
             detected_ppe = {}
@@ -741,22 +1188,30 @@ class SafetyComplianceEdge:
                     logger.info(f"[PROCESS] Frame {frame_num}: STEP 8 - Running PPE detection on {len(persons)} persons...")
                 try:
                     with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.PPE_DETECTION, frame_token):
+                        ppe_detections = self.ppe_detector._detect_ppe_items(frame)
                         # for each persons we get related boxes
                         for person in persons:
                             track_id = person.get('track_id', -1)
                             if track_id > -1:
                                 # Get zones for this person
-                                zones = self.zone_manager.get_zones_for_bbox(person['bbox'], frame_size)
+                                zones = zone_manager.get_zones_for_bbox(person['bbox'], frame_size)
                                 zone_ids = [z.id for z in zones]
 
                                 compliance = self.ppe_detector.check_compliance(
                                     frame=frame,
-                                    detections=detections,
+                                    detections=ppe_detections,
                                     person_bbox=person['bbox'],
                                     zone_ids=zone_ids,
                                     track_id=track_id
                                 )
                                 detected_ppe[track_id] = set(compliance.get('detected_ppe', []))
+                                # --- Metrics: accumulate PPE per track ---
+                                with self._metrics_ppe_lock:
+                                    if track_id not in self._metrics_ppe_per_track:
+                                        self._metrics_ppe_per_track[track_id] = set()
+                                    self._metrics_ppe_per_track[track_id].update(
+                                        compliance.get('detected_ppe', [])
+                                    )
                     ppe_time = time.time() - ppe_start
                     if self.debug_mode:
                         logger.info(f"[PROCESS] Frame {frame_num}: STEP 8 DONE - PPE detection completed in {ppe_time:.3f}s")
@@ -782,6 +1237,27 @@ class SafetyComplianceEdge:
                     logger.error(f"[PROCESS] Frame {frame_num}: STEP 9 FAILED - Smoke/fire detection error after {smoke_time:.3f}s: {e}", exc_info=True)
                     smoke_fire_alerts = []
 
+            action_rec_info = []
+            # logger.info(f"Action recognition is available self.action_recognition : {self.action_recognition}")
+            if self.action_recognition :
+                action_start = time.time()
+                if self.debug_mode :
+                    logger.info(f"[PROCESS] Frame {frame_num}: STEP 9 - Running action recognition detection...")
+                try:
+                    with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.ACTION_RECOGNITION, frame_token):
+                        action_rec_info = self.action_recognition.detect(frame, detections)
+                    action_time = time.time() - action_start
+                    if self.debug_mode:
+                        logger.info(f"[PROCESS] Frame {frame_num}: STEP 9 DONE - action detection completed in {action_time:.3f}s - {len(action_rec_info)} alerts")
+                except Exception as e:
+                    smoke_time = time.time() - action_start
+                    logger.error(f"[PROCESS] Frame {frame_num}: STEP 9 FAILED - action detection error after {action_time:.3f}s: {e}", exc_info=True)
+                    action_rec_info = []
+
+
+                # print all the detections, actions which were detected.
+                # logger.info(f"[PROCESS] Frame {frame_num}: STEP 9.5 - action_info {action_rec_info}")
+
             # Evaluate rules
             rule_start = time.time()
             if self.debug_mode:
@@ -792,11 +1268,13 @@ class SafetyComplianceEdge:
                 eval_start = time.time()
                 if self.debug_mode:
                     logger.info(f"[PROCESS] Frame {frame_num}: STEP 10 - Calling rule_engine.evaluate() NOW...")
-                violations = self.rule_engine.evaluate(
+
+                violations = rule_engine.evaluate(
                     detections=detections,
                     frame_size=frame_size,
                     detected_ppe=detected_ppe,
-                    smoke_fire_alerts=smoke_fire_alerts
+                    smoke_fire_alerts=smoke_fire_alerts,
+                    detected_actions=action_rec_info
                 )
                 eval_time = time.time() - eval_start
                 if self.debug_mode:
@@ -828,6 +1306,35 @@ class SafetyComplianceEdge:
                             violation_details=violation_details
                         )
 
+            # --- Metrics: record unique violations as recent alerts ---
+            if violations:
+                import datetime as _dt
+                for violation in violations:
+                    # Use track_ids if available; otherwise use a pseudo sentinel so
+                    # violations with no specific track (smoke/fire/action/falling) are still logged.
+                    track_id_list = list(violation.track_ids) if violation.track_ids else [-1]
+                    for track_id in track_id_list:
+                        dedup_key = (track_id, violation.rule_id)
+                        with self._metrics_alerts_lock:
+                            if dedup_key not in self._metrics_seen_violations:
+                                self._metrics_seen_violations.add(dedup_key)
+                                self._metrics_alerts.append({
+                                    'time': _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                    'type': violation.rule_name if violation.rule_name else str(violation.rule_id),
+                                    'location': violation.zone_id if violation.zone_id else camera_id,
+                                })
+
+            # append smoke and fire detection alerts to the detection list
+            if smoke_fire_alerts != [] :
+                for det in smoke_fire_alerts :
+                    detections.append(det)
+
+            # Store per-frame detections in frame buffer after all detectors have run
+            # (persons + vehicles + smoke/fire all present in detections at this point)
+            self.frame_buffer.update_frame_metadata(
+                camera_id, timestamp, {'detections': detections, 'timestamp': timestamp}
+            )
+                    
             # Debug visualization: write annotated full-length frame if enabled
             if self.debug_video_enabled:
                 try:
@@ -868,18 +1375,30 @@ class SafetyComplianceEdge:
 
             # Periodic cleanup
             if self._frame_count % 100 == 0:
-                self.rule_engine.cleanup_stale_tracks(self._active_track_ids)
-                
-                # Cleanup stale violations in alarm scheduler
+                cam_track_ids = self._active_track_ids.get(camera_id, set())
+                rule_engine.cleanup_stale_tracks(cam_track_ids)
+
+                # Cleanup stale violations in alarm scheduler — scoped to this camera only
                 if self.alarm_scheduler:
-                    self.alarm_scheduler.cleanup_stale_violations(self._active_track_ids)
-                
+                    self.alarm_scheduler.cleanup_stale_violations(camera_id, cam_track_ids)
+
+                # Purge metrics for tracks that are no longer visible on this camera
+                with self._metrics_ppe_lock:
+                    for tid in [t for t in self._metrics_ppe_per_track if t not in cam_track_ids]:
+                        del self._metrics_ppe_per_track[tid]
+                with self._metrics_alerts_lock:
+                    stale_seen = [k for k in self._metrics_seen_violations if k[0] not in cam_track_ids]
+                    for k in stale_seen:
+                        self._metrics_seen_violations.discard(k)
+                    if len(self._metrics_alerts) > 1000:
+                        self._metrics_alerts = self._metrics_alerts[-1000:]
+
         except Exception as e:
             process_time = time.time() - process_start
             logger.error(f"[PROCESS] Frame {frame_num} FAILED after {process_time:.3f}s: {e}", exc_info=True)
             # Re-raise to ensure thread pool knows it failed
             raise
-    
+    # @profile
     def _process_frame_food_inspection(self, camera_id: str, frame, timestamp: float):
         """Process frame for food inspection pipeline"""
         process_start = time.time()
@@ -901,7 +1420,16 @@ class SafetyComplianceEdge:
                 camera_config = self.camera_manager.get_config(camera_id)
             
             frame_size = (frame.shape[1], frame.shape[0])
-            
+
+            if camera_id in self._stopping_cameras:
+                return
+
+            # Resolve this camera's isolated rule engine (own cooldown +
+            # temporal-smoothing state, since hand track IDs are not unique
+            # across cameras).
+            _, rule_engine = self._get_camera_runtime(camera_id)
+            self._ensure_calibrator(camera_id, frame_size)
+
             # 1. Detect hands
             hands = []
             if self.hand_detector:
@@ -926,12 +1454,12 @@ class SafetyComplianceEdge:
                     logger.error(f"[FOOD_INSPECTION] Frame {frame_num}: Hand tracking error: {e}", exc_info=True)
                     tracked_hands = hands  # Use untracked hands as fallback
             
-            # Update active track IDs for hands
+            # Update active track IDs for this camera
             hand_track_ids = set()
             for hand in tracked_hands:
                 if 'track_id' in hand and hand['track_id'] > 0:
                     hand_track_ids.add(hand['track_id'])
-            self._active_track_ids = hand_track_ids
+            self._active_track_ids[camera_id] = hand_track_ids
             
             # 3. Detect food objects
             food_objects = []
@@ -1012,9 +1540,9 @@ class SafetyComplianceEdge:
             
             # 5. Evaluate food inspection rules
             violations = []
-            if self.rule_engine:
+            if rule_engine:
                 try:
-                    violations = self.rule_engine.evaluate_food_inspection(
+                    violations = rule_engine.evaluate_food_inspection(
                         hands=tracked_hands,
                         food_objects=food_objects,
                         glove_detections=glove_detections,
@@ -1079,10 +1607,19 @@ class SafetyComplianceEdge:
                 if self.hand_tracker:
                     # Cleanup stale hand tracks
                     self.hand_tracker.update([])  # Pass empty to trigger cleanup
-                
-                # Cleanup stale violations in alarm scheduler
+
+                # Cleanup stale violations in alarm scheduler — scoped to this camera only
+                cam_track_ids = self._active_track_ids.get(camera_id, set())
                 if self.alarm_scheduler:
-                    self.alarm_scheduler.cleanup_stale_violations(self._active_track_ids)
+                    self.alarm_scheduler.cleanup_stale_violations(camera_id, cam_track_ids)
+
+                # Purge metrics for tracks that are no longer visible on this camera
+                with self._metrics_alerts_lock:
+                    stale_seen = [k for k in self._metrics_seen_violations if k[0] not in cam_track_ids]
+                    for k in stale_seen:
+                        self._metrics_seen_violations.discard(k)
+                    if len(self._metrics_alerts) > 1000:
+                        self._metrics_alerts = self._metrics_alerts[-1000:]
             
         except Exception as e:
             process_time = time.time() - process_start
@@ -1131,11 +1668,18 @@ class SafetyComplianceEdge:
                 # Get camera config
                 camera_config = self.camera_manager.get_config(camera_id)
                 frame_size = (frame.shape[1], frame.shape[0])
-                
+
+                if camera_id in self._stopping_cameras:
+                    continue
+
+                # Resolve this camera's isolated zone manager + rule engine.
+                zone_manager, rule_engine = self._get_camera_runtime(camera_id)
+                self._ensure_calibrator(camera_id, frame_size)
+
                 # Update tracker
                 if detections:
                     with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.TRACKING, frame_token):
-                        tracked_objects = self.tracker.update(detections)
+                        tracked_objects = self.tracker.update(detections, camera_id=camera_id)
                     
                     # Update detections with track IDs by matching bboxes
                     for det in detections:
@@ -1154,9 +1698,9 @@ class SafetyComplianceEdge:
                         if best_match:
                             det['track_id'] = best_match['track_id']
                 
-                # Update active track IDs
-                self._active_track_ids = set(d.get('track_id', -1) for d in detections if d.get('track_id', -1) > 0)
-                
+                # Update active track IDs for this camera
+                self._active_track_ids[camera_id] = set(d.get('track_id', -1) for d in detections if d.get('track_id', -1) > 0)
+
                 # Filter persons and vehicles
                 persons = self.object_detector.filter_persons(detections)
                 vehicles = []
@@ -1172,7 +1716,7 @@ class SafetyComplianceEdge:
                         for person in persons:
                             track_id = person.get('track_id', -1)
                             if track_id > 0:
-                                zones = self.zone_manager.get_zones_for_bbox(person['bbox'], frame_size)
+                                zones = zone_manager.get_zones_for_bbox(person['bbox'], frame_size)
                                 zone_ids = [z.id for z in zones]
                                 
                                 compliance = self.ppe_detector.check_compliance(
@@ -1191,7 +1735,7 @@ class SafetyComplianceEdge:
                 
                 # Evaluate rules
                 with PerformanceContext(self.fps_tracker, camera_id, ProcessingStage.RULE_EVALUATION, frame_token):
-                    violations = self.rule_engine.evaluate(
+                    violations = rule_engine.evaluate(
                         detections=detections,
                         frame_size=frame_size,
                         detected_ppe=detected_ppe,
@@ -1222,10 +1766,14 @@ class SafetyComplianceEdge:
             except Exception as e:
                 logger.error(f"Error processing batched frame from {camera_id}: {e}", exc_info=True)
         
-        # Periodic cleanup
+        # Periodic cleanup — scoped per camera so we only remove that camera's stale tracks.
         if self._frame_count % 100 == 0:
-            self.rule_engine.cleanup_stale_tracks(self._active_track_ids)
-        
+            for cam_id, eng in list(self.rule_engines.items()):
+                cam_track_ids = self._active_track_ids.get(cam_id, set())
+                eng.cleanup_stale_tracks(cam_track_ids)
+                if self.alarm_scheduler:
+                    self.alarm_scheduler.cleanup_stale_violations(cam_id, cam_track_ids)
+
         logger.debug(f"Batch processing completed: {len(batched_frames)} frames processed, total frames: {self._frame_count}")
 
     def _get_debug_video_writer(self, camera_id: str, frame) -> Optional["cv2.VideoWriter"]:
@@ -1259,17 +1807,16 @@ class SafetyComplianceEdge:
             output_dir = Path(self.debug_video_output_dir or "output/videos/debug")
             output_dir.mkdir(parents=True, exist_ok=True)
 
-            # Single debug video per camera per run; include pipeline type in filename
-            # Use a single timestamp for the entire run (use start time if available, otherwise current time)
-            if hasattr(self, '_start_time') and self._start_time:
-                timestamp_str = time.strftime("%Y%m%d_%H%M%S", time.localtime(self._start_time))
-            else:
-                timestamp_str = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+            # Use the current wall-clock time so each recording session gets a
+            # unique filename even when the same camera is stopped and restarted
+            # within the same pipeline run.
+            timestamp_str = time.strftime("%Y%m%d_%H%M%S", time.localtime())
             video_filename = f"debug_{self.pipeline_type}_{camera_id}_{timestamp_str}.mp4"
             video_path = output_dir / video_filename
 
-            # Try multiple codecs if mp4v fails
-            codecs_to_try = ['mp4v', 'XVID', 'MJPG', 'X264']
+            # Try H.264 first (browser-compatible), then fall back to mpeg4-based codecs
+            # avc1/H264/h264 produce H.264 streams that all browsers can play natively
+            codecs_to_try = ['avc1', 'H264', 'h264', 'mp4v', 'XVID', 'MJPG']
             writer = None
             codec_used = None
             
@@ -1322,7 +1869,81 @@ class SafetyComplianceEdge:
                 f"(fps={target_fps}, size={w}x{h}, codec={codec_used})"
             )
             self._debug_video_writers[camera_id] = writer
+            # Track the video path so we can save the companion JSON alongside it
+            self._metrics_video_paths[camera_id] = str(video_path)
             return writer
+
+    # ------------------------------------------------------------------
+    # Metrics JSON helper
+    # ------------------------------------------------------------------
+    def _save_metrics_json(self):
+        """
+        Write a companion <video_basename>.json file for each debug video,
+        containing PPE compliance percentages and the recorded unique alerts.
+        Called once when the pipeline stops, after video writers are released.
+        """
+        import json
+        from pathlib import Path
+
+        # Define the PPE items we care to report on.
+        # These keys should match the labels in the frontend PPE_LABELS.
+        # The values are lists of class names that might come from the detectors.
+        # We include both the standard PascalCase names from PPEDetector and 
+        # the lowercase names typically seen in standard YOLO/ObjectDetector output.
+        PPE_REPORT_ITEMS = {
+            'hardhat':  ['Hardhat', 'hardhat', 'Helmet', 'helmet'],
+            'vest':     ['Safety Vest', 'vest', 'Safety_Vest', 'safety_vest'],
+            'shoes':    ['machinery', 'boots', 'shoes', 'Boots', 'Shoes', 'shoe', 'Shoe'],
+            'goggles':  ['Safety Cone', 'goggles', 'safety_glasses', 'Glasses', 'glasses', 'Goggles'],
+            'mask':     ['Mask', 'mask', 'Face_Mask', 'face_mask'],
+        }
+
+        # snapshots
+        with self._metrics_ppe_lock:
+            all_tracks = {tid: set(items) for tid, items in self._metrics_ppe_per_track.items()}
+        with self._metrics_alerts_lock:
+            all_alerts = list(self._metrics_alerts)
+
+        total_tracks = len(all_tracks)
+        ppe_compliance = {}
+
+        for label, aliases in PPE_REPORT_ITEMS.items():
+            if total_tracks == 0:
+                ppe_compliance[label] = 0.0
+            else:
+                # Case-insensitive matching against the aliases
+                aliases_lower = [a.lower() for a in aliases]
+                count = 0
+                for track_id, ppe_set in all_tracks.items():
+                    ppe_set_lower = {item.lower() for item in ppe_set}
+                    if any(alias_l in ppe_set_lower for alias_l in aliases_lower):
+                        count += 1
+                
+                ppe_compliance[label] = round((count / total_tracks) * 100, 1)
+
+        if self.debug_mode and total_tracks > 0:
+            logger.info(f"[METRICS] Aggregated PPE data for {total_tracks} tracks: {ppe_compliance}")
+
+        payload = {
+            'ppe_compliance': ppe_compliance,
+            'recent_alerts': all_alerts,
+        }
+
+        # Write one JSON per camera (each camera gets its own debug video)
+        if not self._metrics_video_paths:
+            logger.warning('[METRICS] No video paths tracked; skipping JSON export.')
+            return
+
+        for camera_id, video_path_str in self._metrics_video_paths.items():
+            video_path = Path(video_path_str)
+            json_path = video_path.with_suffix('.json')
+            try:
+                with open(json_path, 'w') as f:
+                    json.dump(payload, f, indent=2)
+                logger.info(f'[METRICS] Saved companion JSON: {json_path}')
+            except Exception as e:
+                logger.error(f'[METRICS] Failed to save JSON for {camera_id}: {e}', exc_info=True)
+
 
     def _annotate_safety_frame(
         self,
@@ -1352,15 +1973,46 @@ class SafetyComplianceEdge:
                 violating_tracks.setdefault(tid, []).append(v.rule_name)
 
         # Draw detections
+        # Chandana. Check detections are empty or not
         if self.debug_video_draw_detections:
             for det in detections or []:
+                # print(det, "det-----")
                 bbox = det.get("bbox")
+                try :
+                    label = det.get("class_name")
+                except :
+                    label = det.get("label", "obj")
+                
+                # if action_type == "action" :
+                #     # color = (255, 255, 0)
+                #     cv2.putText(
+                #     annotated,
+                #     label,
+                #     (5, 5 + 5),
+                #     cv2.FONT_HERSHEY_SIMPLEX,
+                #     0.4,
+                #     (255, 255, 255),
+                #     1,
+                #     )
+                # print(bbox)
                 if not bbox or len(bbox) != 4:
                     continue
                 x1, y1, x2, y2 = map(int, bbox)
-                label = det.get("label", "obj")
-                if label != "Person":
-                    continue
+                # label = det.get("label", "obj")
+
+                # Chandana added code for plotting
+                if label == "fire" :
+                    color = (0, 255, 255)
+                    cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 1)
+                if label == "smoke" :
+                    color = (255, 0, 255)
+                    cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 1)
+                
+                
+
+                # if label != "person":
+                #     continue
+                action_label = det.get("action_label")
                 conf = det.get("confidence", 0.0)
                 track_id = det.get("track_id")
 
@@ -1386,12 +2038,27 @@ class SafetyComplianceEdge:
                 cv2.putText(
                     annotated,
                     text,
-                    (x1, y1 - 2),
+                    (x1 + 10 , y1 - 2),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.4,
+                    1,
                     (0, 0, 0),
                     1,
                 )
+
+                if (action_label == "fighting"):
+                    action_label = "falling"
+                
+                cv2.putText(
+                    annotated,
+                    action_label,
+                    (x1, y1 + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1,
+                    (255, 255, 255),
+                    1,
+                    )
+
+                
 
         # Draw tracked objects (emphasis)
         if self.debug_video_draw_tracks:
@@ -1892,7 +2559,7 @@ class SafetyComplianceEdge:
                 time.sleep(0.1)
         
         logger.info("Batch processing worker thread stopped")
-    
+    # @profile
     def _create_event(self, camera_id: str, violation, current_frame=None, frame_timestamp=None):
         """Create event from rule violation
         
@@ -1909,18 +2576,61 @@ class SafetyComplianceEdge:
             track_ids=violation.track_ids,
             bboxes=violation.bboxes,
             zone_id=violation.zone_id,
-            details=violation.details
+            details=violation.details,
+            frame_timestamp=frame_timestamp,
         )
 
-        # Queue for upload
+        # Use frame buffer snapshot; fall back to the live frame if buffer had nothing
+        if not event.snapshot_bytes and current_frame is not None:
+            try:
+                import cv2 as _cv2
+                _, _enc = _cv2.imencode('.jpg', current_frame, [_cv2.IMWRITE_JPEG_QUALITY, 85])
+                event.snapshot_bytes = _enc.tobytes()
+            except Exception as _e:
+                logger.warning(f"Failed to encode current_frame as snapshot: {_e}")
+
+        # Upload snapshot to MinIO (non-blocking, returns object name immediately)
+        snapshot_url = None
+        if self.minio_uploader and event.snapshot_bytes:
+            obj_name = self.minio_uploader.upload_snapshot(
+                jpeg_bytes=event.snapshot_bytes,
+                event_id=event.id,
+                camera_id=event.camera_id,
+                timestamp=event.timestamp,
+            )
+            if obj_name:
+                snapshot_url = self.minio_uploader.snapshot_url(obj_name)
+
+        # Build payload (include snapshot URL if available)
+        event_payload = event.to_dict()
+        if snapshot_url:
+            event_payload['snapshot_url'] = snapshot_url
+
+        # Queue for upload to Kafka/HTTP backend
         self.upload_queue.enqueue(
             event_id=event.id,
             camera_id=event.camera_id,
             rule_id=event.rule_id,
             timestamp=event.timestamp,
             severity=event.severity,
-            payload=event.to_dict()
+            payload=event_payload
         )
+
+        # Persist to MongoDB (non-blocking)
+        if self.mongo_writer:
+            self.mongo_writer.write_event(event_payload, snapshot_url=snapshot_url)
+
+        # Publish to Kafka directly (bypasses store-and-forward queue which is HTTP-only)
+        if self.kafka_producer:
+            try:
+                device_type = self.config.get('detection', {}).get('device', 'cpu')
+                self.kafka_producer.publish_event(event_payload, device_type=device_type)
+            except Exception as _e:
+                logger.warning(f"Kafka publish failed for event {event.id}: {_e}")
+
+        # Publish high/critical alerts to Redis for real-time dashboard (non-blocking)
+        if self.redis_publisher:
+            self.redis_publisher.publish_alert(event_payload)
 
         logger.info(f"Event created: {event.id} ({violation.rule_name})")
 
@@ -1965,215 +2675,11 @@ class SafetyComplianceEdge:
         if self.events_json_path:
             self._export_event_to_json(event, violation)
 
-        # Schedule video generation after post-event frames are captured
-        if self.video_output_dir:
-            logger.info(f"[VIDEO] Video generation enabled for event {event.id}, starting immediate frame capture...")
-            # Capture frames IMMEDIATELY (synchronously) while buffer is still available
-            captured_frames = None
-            try:
-                logger.info(f"[VIDEO] Attempting to capture frames immediately for event {event.id}...")
-                
-                # First, try to use current frame if available (most reliable)
-                if current_frame is not None and frame_timestamp is not None:
-                    import numpy as np
-                    logger.info(f"[VIDEO] Using current frame as base for event {event.id} (timestamp: {frame_timestamp})")
-                    captured_frames = [(current_frame.copy(), frame_timestamp)]
-                
-                # Then try to get more frames from buffer
-                if self.frame_buffer:
-                    buffer = self.frame_buffer.get_buffer(camera_id)
-                    if buffer:
-                        buffer_size = len(buffer) if hasattr(buffer, '__len__') else 0
-                        oldest = buffer.oldest_timestamp if hasattr(buffer, 'oldest_timestamp') else None
-                        newest = buffer.newest_timestamp if hasattr(buffer, 'newest_timestamp') else None
-                        logger.info(f"[VIDEO] Buffer status for {camera_id}: {buffer_size} frames available, range: {oldest}-{newest}, event timestamp: {event.timestamp}")
-                        
-                        if buffer_size > 0:
-                            # Calculate how many frames we need based on duration and FPS
-                            # Assume ~15 FPS, so for 1 second we need ~15 frames, but get more to be safe
-                            target_fps = buffer.target_fps if hasattr(buffer, 'target_fps') else 15.0
-                            min_frames_needed = max(10, int(self.video_clip_duration * target_fps))
-                            
-                            # Get frames around event timestamp (half before, half after)
-                            half_duration = self.video_clip_duration / 2.0
-                            clip_frames = buffer.get_clip_frames(
-                                event.timestamp,
-                                pre_seconds=half_duration,
-                                post_seconds=half_duration
-                            )
-                            if clip_frames:
-                                # Store frames as list of (frame, timestamp) tuples
-                                buffer_frames = [(f.frame.copy(), f.timestamp) for f in clip_frames]
-                                pre_count = sum(1 for _, ts in buffer_frames if ts < event.timestamp)
-                                post_count = sum(1 for _, ts in buffer_frames if ts >= event.timestamp)
-                                logger.info(f"[VIDEO] Captured {len(buffer_frames)} frames from buffer for event {event.id} (pre-event: {pre_count}, post-event: {post_count})")
-                                
-                                # Merge with current frame if we have it
-                                if captured_frames:
-                                    # Combine: current frame + buffer frames, avoiding duplicates
-                                    all_timestamps = {ts for _, ts in captured_frames}
-                                    for frame, ts in buffer_frames:
-                                        if ts not in all_timestamps:
-                                            captured_frames.append((frame, ts))
-                                            all_timestamps.add(ts)
-                                    # Sort by timestamp
-                                    captured_frames.sort(key=lambda x: x[1])
-                                    logger.info(f"[VIDEO] Combined current frame with buffer: {len(captured_frames)} total frames")
-                                else:
-                                    captured_frames = buffer_frames
-                            else:
-                                logger.warning(f"[VIDEO] get_clip_frames returned empty for event {event.id}, trying fallback...")
-                                # Try to get latest frames as fallback - get enough for the duration
-                                if buffer_size > 0:
-                                    target_fps = buffer.target_fps if hasattr(buffer, 'target_fps') else 15.0
-                                    min_frames_needed = max(10, int(self.video_clip_duration * target_fps))
-                                    all_frames = buffer.get_frames(count=min(max(min_frames_needed, 30), buffer_size))
-                                    if all_frames:
-                                        buffer_frames = [(f.frame.copy(), f.timestamp) for f in all_frames]
-                                        logger.info(f"[VIDEO] Captured {len(buffer_frames)} latest frames as fallback for event {event.id}")
-                                        
-                                        # Merge with current frame if we have it
-                                        if captured_frames:
-                                            all_timestamps = {ts for _, ts in captured_frames}
-                                            for frame, ts in buffer_frames:
-                                                if ts not in all_timestamps:
-                                                    captured_frames.append((frame, ts))
-                                            captured_frames.sort(key=lambda x: x[1])
-                                            logger.info(f"[VIDEO] Combined current frame with latest buffer frames: {len(captured_frames)} total frames")
-                                        else:
-                                            captured_frames = buffer_frames
-                    else:
-                        logger.warning(f"[VIDEO] No buffer found for camera {camera_id} for event {event.id}, using current frame only")
-                else:
-                    logger.warning(f"[VIDEO] Frame buffer not initialized for event {event.id}, using current frame only")
-            except Exception as e:
-                logger.error(f"[VIDEO] Error capturing frames immediately for event {event.id}: {e}", exc_info=True)
-            
-            # Ensure we have minimum frames for the duration
-            if captured_frames:
-                # Calculate minimum frames needed
-                target_fps = 15.0  # Default FPS
-                if self.frame_buffer:
-                    buffer = self.frame_buffer.get_buffer(camera_id)
-                    if buffer and hasattr(buffer, 'target_fps'):
-                        target_fps = buffer.target_fps
-                
-                min_frames_needed = max(10, int(self.video_clip_duration * target_fps))
-                
-                if len(captured_frames) < min_frames_needed:
-                    logger.warning(f"[VIDEO] Only captured {len(captured_frames)} frames, need at least {min_frames_needed} for {self.video_clip_duration}s clip. Will try to get more after delay.")
-                else:
-                    logger.info(f"[VIDEO] Captured {len(captured_frames)} frames (need {min_frames_needed} for {self.video_clip_duration}s clip)")
-            
-            if not captured_frames:
-                logger.warning(f"[VIDEO] No frames captured immediately for event {event.id} - will try again after delay")
-            
-            # Now schedule delayed video generation with captured frames
-            # Store captured_frames in a mutable container so it can be updated in the closure
-            captured_frames_container = {'frames': captured_frames}
-            
-            def delayed_video_creation():
-                try:
-                    logger.info(f"[VIDEO] Scheduling video generation for event {event.id}, waiting 5.5s for post-event frames... (initially captured: {len(captured_frames_container['frames']) if captured_frames_container['frames'] else 0})")
-                    
-                    # Wait for post-event frames to accumulate
-                    time.sleep(5.5)
-                    
-                    # Try to capture additional post-event frames if buffer is still available
-                    additional_frames = None
-                    try:
-                        buffer = self.frame_buffer.get_buffer(camera_id) if self.frame_buffer else None
-                        
-                        if buffer:
-                            logger.info(f"[VIDEO] Attempting to capture additional frames after delay for event {event.id}...")
-                            # Calculate frames needed for the duration
-                            target_fps = buffer.target_fps if hasattr(buffer, 'target_fps') else 15.0
-                            min_frames_needed = max(10, int(self.video_clip_duration * target_fps))
-                            
-                            # Get frames around event timestamp (half before, half after)
-                            half_duration = self.video_clip_duration / 2.0
-                            clip_frames = buffer.get_clip_frames(
-                                event.timestamp,
-                                pre_seconds=half_duration,
-                                post_seconds=half_duration
-                            )
-                            if clip_frames:
-                                additional_frames = [(f.frame.copy(), f.timestamp) for f in clip_frames]
-                                logger.info(f"[VIDEO] Captured {len(additional_frames)} frames after delay for event {event.id}")
-                            else:
-                                logger.warning(f"[VIDEO] get_clip_frames returned empty after delay for event {event.id}")
-                        else:
-                            logger.warning(f"[VIDEO] Buffer not available after delay for event {event.id}")
-                    except Exception as e:
-                        logger.error(f"[VIDEO] Error capturing additional frames after delay for event {event.id}: {e}", exc_info=True)
-                    
-                    # Use additional frames if available, otherwise use initially captured frames
-                    frames_to_use = additional_frames if additional_frames else captured_frames_container['frames']
-                    
-                    # Ensure we have minimum frames for the duration
-                    if frames_to_use:
-                        target_fps = 15.0  # Default
-                        if self.frame_buffer:
-                            buffer = self.frame_buffer.get_buffer(camera_id)
-                            if buffer and hasattr(buffer, 'target_fps'):
-                                target_fps = buffer.target_fps
-                        
-                        min_frames_needed = max(10, int(self.video_clip_duration * target_fps))
-                        
-                        # If we don't have enough frames, try to get more from buffer
-                        if len(frames_to_use) < min_frames_needed:
-                            logger.warning(f"[VIDEO] Only have {len(frames_to_use)} frames, need {min_frames_needed} for {self.video_clip_duration}s clip. Trying to get more...")
-                            if self.frame_buffer:
-                                buffer = self.frame_buffer.get_buffer(camera_id)
-                                if buffer:
-                                    # Get latest frames to fill the gap
-                                    buffer_size = len(buffer) if hasattr(buffer, '__len__') else 0
-                                    if buffer_size > 0:
-                                        extra_frames = buffer.get_frames(count=min(min_frames_needed - len(frames_to_use) + 5, buffer_size))
-                                        if extra_frames:
-                                            extra_frame_list = [(f.frame.copy(), f.timestamp) for f in extra_frames]
-                                            # Merge avoiding duplicates
-                                            existing_timestamps = {ts for _, ts in frames_to_use}
-                                            for frame, ts in extra_frame_list:
-                                                if ts not in existing_timestamps:
-                                                    frames_to_use.append((frame, ts))
-                                            frames_to_use.sort(key=lambda x: x[1])
-                                            logger.info(f"[VIDEO] Added extra frames: now have {len(frames_to_use)} total frames")
-                        
-                        # If still not enough, duplicate frames to reach minimum
-                        if len(frames_to_use) < min_frames_needed and len(frames_to_use) > 0:
-                            logger.warning(f"[VIDEO] Only have {len(frames_to_use)} frames, duplicating to reach {min_frames_needed} frames for {self.video_clip_duration}s clip")
-                            while len(frames_to_use) < min_frames_needed:
-                                # Duplicate the last frame
-                                last_frame, last_ts = frames_to_use[-1]
-                                frames_to_use.append((last_frame.copy(), last_ts + 0.033))  # Add ~30ms spacing
-                    
-                    logger.info(f"[VIDEO] Starting video generation for event {event.id}... (frames_to_use: {len(frames_to_use) if frames_to_use else 0}, initially_captured: {len(captured_frames_container['frames']) if captured_frames_container['frames'] else 0}, additional: {len(additional_frames) if additional_frames else 0})")
-                    
-                    if frames_to_use and len(frames_to_use) > 0:
-                        self._create_annotated_video_from_frames(event, violation, camera_id, frames_to_use)
-                    else:
-                        logger.error(f"[VIDEO] No frames available for video generation for event {event.id} (captured: {len(captured_frames_container['frames']) if captured_frames_container['frames'] else 0}, additional: {len(additional_frames) if additional_frames else 0})")
-                    
-                    logger.info(f"[VIDEO] Video generation completed for event {event.id}")
-                except Exception as e:
-                    logger.error(f"[VIDEO] Error in delayed video creation for event {event.id}: {e}", exc_info=True)
-                finally:
-                    # Remove thread from tracking list
-                    with self._video_threads_lock:
-                        current_thread = threading.current_thread()
-                        if current_thread in self._video_threads:
-                            self._video_threads.remove(current_thread)
-            
-            thread = threading.Thread(target=delayed_video_creation, daemon=False)  # Non-daemon to ensure completion
-            thread.start()
-            
-            # Track thread so we can wait for it on shutdown
-            with self._video_threads_lock:
-                self._video_threads.append(thread)
-            
-            logger.info(f"[VIDEO] Scheduled video generation thread for event {event.id} (captured {len(captured_frames) if captured_frames else 0} frames immediately, will wait 5.5s for post-event frames)")
-    
+        # Video clip generation is now handled entirely by EventBuffer._generate_clip()
+        # which runs in its background thread after post_event_seconds have elapsed.
+        # on_clip_ready callback (wired in _initialize_components) then writes to disk,
+        # uploads to MinIO, and notifies the backend with the clip URL.
+    # @profile
     def _send_alarm(self, track_id: int, rule_id: str, camera_id: str, 
                     violation_details: dict, alarm_type: str):
         """
@@ -2208,48 +2714,44 @@ class SafetyComplianceEdge:
                 }
             }
             
+            alarm_id = f"alarm_{track_id}_{rule_id}_{int(time.time() * 1000)}"
+            alarm_event['id'] = alarm_id
+
             # Queue for upload (same as regular events)
             self.upload_queue.enqueue(
-                event_id=f"alarm_{track_id}_{rule_id}_{int(time.time() * 1000)}",
+                event_id=alarm_id,
                 camera_id=camera_id,
                 rule_id=rule_id,
                 timestamp=alarm_event['timestamp'],
                 severity=alarm_event['severity'],
                 payload=alarm_event
             )
-            
+
+            # Persist alarm to MongoDB (non-blocking)
+            if self.mongo_writer:
+                self.mongo_writer.write_alarm(alarm_event)
+
+            # Publish high/critical alarms to Redis (non-blocking)
+            if self.redis_publisher:
+                self.redis_publisher.publish_alert(alarm_event)
+
             logger.info(f"Alarm sent: type={alarm_type}, track_id={track_id}, rule_id={rule_id}, camera_id={camera_id}")
             
         except Exception as e:
             logger.error(f"Error sending alarm: {e}", exc_info=True)
-    
+    # @profile
     def _upload_event(self, event) -> bool:
         """
-        Upload event to backend via Kafka or HTTP
-        
-        Tries Kafka first if enabled, falls back to HTTP if Kafka fails or is disabled
+        Upload event to backend SQL DB via HTTP POST to /api/events.
+        Kafka publishing is done directly in _create_event to avoid double-publishing.
         """
-        # Try Kafka first if enabled
-        if self.kafka_producer:
-            try:
-                # Get device type from detection config
-                device_type = self.config.get('detection', {}).get('device', 'cpu')
-                
-                # Publish to Kafka
-                success = self.kafka_producer.publish_event(event.payload, device_type=device_type)
-                if success:
-                    logger.debug(f"Event published to Kafka: {event.id}")
-                    return True
-                else:
-                    logger.warning(f"Kafka publish failed for event {event.id}, falling back to HTTP")
-            except Exception as e:
-                logger.warning(f"Kafka publish error for event {event.id}: {e}. Falling back to HTTP")
-        
-        # Fallback to HTTP
         try:
             import requests
 
-            backend_url = self.config.get('device', {}).get('backend_url', 'http://localhost:8001')
+            backend_url = self.config.get('device', {}).get('backend_url', 'http://host.docker.internal:8000')
+            if backend_url == 'disabled':
+                return True  # silently skip
+
             response = requests.post(
                 f"{backend_url}/api/events",
                 json=event.payload,
@@ -2266,7 +2768,123 @@ class SafetyComplianceEdge:
         except Exception as e:
             logger.error(f"Failed to upload event via HTTP: {e}")
             return False
-    
+
+    # Clip uploads to MinIO finish before the event has been flushed from the
+    # upload_queue into the backend DB, so the first attempt gets a 404.
+    # A short initial delay covers the normal upload latency; exponential
+    # backoff handles congested/slow queues without blocking the MinIO thread.
+    _CLIP_URL_NOTIFY_ATTEMPTS = 10
+    _CLIP_URL_NOTIFY_INITIAL_DELAY = 3   # seconds before first attempt
+    _CLIP_URL_NOTIFY_BASE_DELAY = 2      # first retry sleep; doubles each time, capped at 30s
+
+    def _handle_clip_ready(self, event, clip):
+        """
+        Called by EventBuffer after a clip is encoded.
+        Writes the clip bytes to disk, uploads to MinIO, and notifies the backend
+        with the resulting URL. Runs inside EventBuffer's background clip thread.
+        """
+        from pathlib import Path
+
+        if not clip.encoded_bytes:
+            logger.warning(f"[CLIP] on_clip_ready: no bytes for event {event.id}, skipping")
+            return
+
+        # Write to disk
+        output_dir = Path(self.video_output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        video_filename = f"{event.id}_{event.camera_id}_{int(event.timestamp)}.mp4"
+        video_path = output_dir / video_filename
+        try:
+            video_path.write_bytes(clip.encoded_bytes)
+            logger.info(f"[CLIP] Written to disk: {video_path} ({len(clip.encoded_bytes)} bytes)")
+        except Exception as e:
+            logger.error(f"[CLIP] Failed to write clip to disk for event {event.id}: {e}")
+            return
+
+        # Upload to MinIO and register URL with backend.
+        # _notify_clip_url runs in its own daemon thread so the MinIO upload
+        # thread is freed immediately and can handle other clips in parallel.
+        if self.minio_uploader:
+            try:
+                _eid = event.id
+                self.minio_uploader.upload_clip(
+                    local_path=str(video_path),
+                    event_id=_eid,
+                    camera_id=event.camera_id,
+                    timestamp=event.timestamp,
+                    on_success=lambda obj, eid=_eid: threading.Thread(
+                        target=self._notify_clip_url,
+                        args=(eid, self.minio_uploader.clip_url(obj)),
+                        daemon=True,
+                        name=f"clip-notify-{eid[:8]}",
+                    ).start(),
+                )
+            except Exception as e:
+                logger.error(f"[CLIP] MinIO upload failed for event {event.id}: {e}")
+
+    def _notify_clip_url(self, event_id: str, clip_url: str):
+        """
+        Register a clip URL with the backend after the MinIO upload completes.
+        Runs in its own daemon thread (spawned by _handle_clip_ready) so the
+        MinIO upload thread is never blocked by retries.
+
+        Flow:
+          1. Wait _CLIP_URL_NOTIFY_INITIAL_DELAY seconds — covers the normal
+             upload_queue flush latency so the first attempt almost always hits
+             an existing event row instead of a 404.
+          2. Retry up to _CLIP_URL_NOTIFY_ATTEMPTS times on 404 (event not yet
+             in DB) or network errors using exponential backoff capped at 30 s.
+          3. Any non-404 HTTP error is treated as permanent — no retry.
+        """
+        try:
+            import requests
+        except Exception as e:
+            logger.error(f"[VIDEO] requests unavailable, cannot register clip URL for {event_id}: {e}")
+            return
+
+        backend_url = self.config.get('device', {}).get('backend_url', 'http://host.docker.internal:8000')
+        if backend_url == 'disabled':
+            return
+
+        # Short initial wait so the event row is in the backend DB before the
+        # first POST. Eliminates 404s in the common case without needing retries.
+        time.sleep(self._CLIP_URL_NOTIFY_INITIAL_DELAY)
+
+        url = f"{backend_url}/api/events/{event_id}/clip"
+        delay = self._CLIP_URL_NOTIFY_BASE_DELAY
+        for attempt in range(1, self._CLIP_URL_NOTIFY_ATTEMPTS + 1):
+            try:
+                response = requests.post(url, json={"clip_url": clip_url}, timeout=10)
+                if response.status_code == 200:
+                    suffix = f" (attempt {attempt})" if attempt > 1 else ""
+                    logger.info(f"[VIDEO] Clip URL registered with backend for event {event_id}{suffix}")
+                    return
+                if response.status_code == 404:
+                    # Event not in backend DB yet — wait and retry with backoff.
+                    if attempt < self._CLIP_URL_NOTIFY_ATTEMPTS:
+                        logger.debug(f"[VIDEO] Event {event_id} not in DB yet (attempt {attempt}), retrying in {delay}s")
+                        time.sleep(delay)
+                        delay = min(delay * 2, 30)
+                        continue
+                    logger.warning(
+                        f"[VIDEO] Gave up registering clip URL for {event_id}: event never "
+                        f"appeared after {self._CLIP_URL_NOTIFY_ATTEMPTS} attempts"
+                    )
+                    return
+                # Any other HTTP status is a permanent error — don't retry.
+                logger.warning(
+                    f"[VIDEO] Failed to register clip URL for {event_id}: HTTP {response.status_code}"
+                )
+                return
+            except Exception as e:
+                if attempt < self._CLIP_URL_NOTIFY_ATTEMPTS:
+                    logger.debug(f"[VIDEO] Clip URL notify failed for {event_id} (attempt {attempt}): {e}, retrying in {delay}s")
+                    time.sleep(delay)
+                    delay = min(delay * 2, 30)
+                    continue
+                logger.error(f"[VIDEO] Clip URL notify gave up for {event_id} after {attempt} attempts: {e}")
+                return
+
     def start(self):
         """Start the edge application"""
         logger.info("Starting SafetyComplianceEdge...")
@@ -2289,8 +2907,9 @@ class SafetyComplianceEdge:
         if self.alarm_scheduler:
             self.alarm_scheduler.start()
         
-        self.camera_manager.start_all()
-        
+        # Do NOT call start_all() here — cameras are started individually
+        # via add_camera() so only explicitly started cameras run.
+
         # Start batch processing worker thread if batching is enabled
         if self._batch_enabled and self.batch_queue:
             import threading
@@ -2373,7 +2992,217 @@ class SafetyComplianceEdge:
                 finally:
                     self._debug_video_writers = {}
 
+        # Save companion metrics JSON alongside each debug video
+        try:
+            self._save_metrics_json()
+        except Exception as e:
+            logger.error(f'[METRICS] Failed to save metrics JSON: {e}', exc_info=True)
+
+        # Release frame buffer memory explicitly so stop() is safe to call
+        # within a long-lived process (e.g. hot-reload or test suite teardown).
+        if self.frame_buffer:
+            self.frame_buffer.clear_all()
+            self.frame_buffer = None
+
         logger.info("SafetyComplianceEdge stopped")
+
+    # ------------------------------------------------------------------
+    # Per-camera hot add / remove (no model reload)
+    # ------------------------------------------------------------------
+
+    def add_camera(self, camera_config: dict) -> tuple:
+        """
+        Add a single camera to an already-running pipeline without reloading models.
+
+        Args:
+            camera_config: Camera dict as produced by CPUPipelineConfig / _build_camera_runtime_entry.
+                           Expected keys: camera_id, rtsp_url (or stream_path), name, location,
+                           enabled, target_fps, ppe_required, zones.
+
+        Returns:
+            (success: bool, message: str)
+        """
+        if self.camera_manager is None:
+            return False, "Pipeline not initialised yet"
+
+        from edge.app.camera_manager import CameraConfig
+
+        camera_id = camera_config.get("camera_id", "")
+        if not camera_id:
+            return False, "camera_config missing camera_id"
+
+        # Clear the stop gate set by remove_camera so frames from this
+        # (re-)added camera are allowed through _on_frame again.
+        self._stopping_cameras.discard(camera_id)
+
+        # Resolve stream URL – CPUPipelineConfig stores it under 'rtsp_url';
+        # the Flask layer may pass 'stream_path' instead.
+        rtsp_url = camera_config.get("rtsp_url") or camera_config.get("stream_path", "")
+        logger.info(f"{rtsp_url} sai the rtsp url for {camera_id} camera")
+
+        cam = CameraConfig(
+            camera_id=camera_id,
+            rtsp_url=rtsp_url,
+            name=camera_config.get("name", ""),
+            location=camera_config.get("location", ""),
+            enabled=camera_config.get("enabled", True),
+            target_fps=float(camera_config.get("target_fps", 15.0)),
+            ppe_required=camera_config.get("ppe_required", []),
+            zones_enabled=camera_config.get("zones", []),
+        )
+
+        added = self.camera_manager.add_camera(cam, start=True)
+        if not added:
+            # Camera was pre-registered during initialize() with start=False.
+            # start_all() is no longer called, so we must start it explicitly here.
+            if camera_id in self._camera_config_cache:
+                started = self.camera_manager.start_camera(camera_id)
+                # Build (or reuse) this camera's isolated zone/rule runtime.
+                self._get_camera_runtime(camera_id)
+                logger.info(f"[HOT-ADD] Camera {camera_id} pre-registered — started: {started}")
+                return True, f"Camera {camera_id} started"
+            return False, f"Camera {camera_id} could not be added (already exists or max cameras reached)"
+
+        # Cache the config so _process_frame can look it up without locking
+        self._camera_config_cache[camera_id] = cam
+        # Store calibration data (if any) so _ensure_calibrator can use it on
+        # the first frame. Always overwrite in case it changed since last add.
+        self._calibration_configs[camera_id] = camera_config.get('calibration')
+        # Build this camera's isolated zone manager + rule engine now that its
+        # config (and zone slugs) is cached.
+        self._get_camera_runtime(camera_id)
+        logger.info(f"[HOT-ADD] Camera {camera_id} added to running pipeline")
+
+        # Also register the camera with the frame buffer so it gets a buffer slot
+        if self.frame_buffer:
+            try:
+                self.frame_buffer.register_camera(camera_id)
+            except Exception:
+                pass  # FrameBuffer may create the slot lazily on first frame
+
+        return True, f"Camera {camera_id} added successfully"
+
+    def remove_camera(self, camera_id: str, wait_video_timeout: float = 30.0) -> tuple:  # noqa: ARG002
+        """
+        Stop a single camera's capture thread and flush its pending video clips.
+        The rest of the pipeline (models, other cameras) keep running.
+
+        Args:
+            camera_id:           Camera to stop.
+            wait_video_timeout:  Kept for API compatibility; no longer used.
+
+        Returns:
+            (success: bool, message: str)
+        """
+        if self.camera_manager is None:
+            return False, "Pipeline not initialised yet"
+
+        # Gate _on_frame permanently for this camera. The capture thread may
+        # still be alive after the join timeout (cv2.read() can block longer
+        # than 5 s), so we must not clear this gate after _remove_camera_inner
+        # returns. It is cleared only when the camera is explicitly re-added.
+        self._stopping_cameras.add(camera_id)
+
+        return self._remove_camera_inner(camera_id)
+
+    def _remove_camera_inner(self, camera_id: str) -> tuple:
+        removed = self.camera_manager.remove_camera(camera_id)
+
+        # Remove from config cache
+        self._camera_config_cache.pop(camera_id, None)
+
+        # Clear all per-camera state so a restart begins fresh at frame 1
+        # with no leftover clip timestamps, debug counters, or callback state.
+        for key in [k for k in self._clip_last_written if k.startswith(f"{camera_id}_")]:
+            del self._clip_last_written[key]
+        self._debug_frame_counters.pop(camera_id, None)
+        self._active_track_ids.pop(camera_id, None)
+
+        # Drain any frames for this camera already submitted to the executor so
+        # they cannot register new violations after we clear the alarm state.
+        # Use a generous timeout — slow frames (action recognition, large models)
+        # can take 3–5 s each, so 2 s was too short and left zombie futures still
+        # running when _drop_camera_runtime was called below.
+        if hasattr(self, '_frame_futures'):
+            pending = [fut for cam, fut, _, _ in self._frame_futures
+                       if cam == camera_id and not fut.done()]
+            for fut in pending:
+                try:
+                    fut.result(timeout=10.0)
+                except Exception:
+                    pass
+
+        # Reset tracker state so stale tracks don't keep triggering rules
+        if self.tracker:
+            self.tracker.reset(camera_id)
+
+        # Drop this camera's zone manager + rule engine so its cooldown and
+        # temporal-smoothing state does not survive into a later re-add.
+        self._drop_camera_runtime(camera_id)
+
+        # Cancel all active violations and scheduled alarms for this camera only.
+        # Do NOT call alarm_scheduler.stop() here — that would kill alarm threads
+        # for every other camera still running.
+        if self.alarm_scheduler:
+            self.alarm_scheduler.clear_camera(camera_id)
+
+        # Force-generate clips for any events still in the post-capture wait queue
+        # BEFORE the frame buffer is deleted. _clip_generation_loop runs in a
+        # separate thread and would otherwise try to read from an already-removed
+        # buffer, silently producing no video.
+        if self.event_buffer:
+            self.event_buffer.drain_camera(camera_id)
+
+        # Finalise the debug video writer for this camera so the MP4 gets its
+        # MOOV atom and is actually playable. Must happen after drain_camera so
+        # no more frames are written concurrently.
+        with self._debug_video_writers_lock:
+            writer = self._debug_video_writers.pop(camera_id, None)
+            if writer is not None:
+                try:
+                    writer.release()
+                    logger.info(f"[DEBUG_VIDEO] Released debug video writer for camera {camera_id}")
+                except Exception as e:
+                    logger.warning(f"[DEBUG_VIDEO] Failed to release writer for {camera_id}: {e}")
+
+        # Safe to remove the frame buffer now that all pending clips are encoded.
+        if self.frame_buffer:
+            self.frame_buffer.remove_camera(camera_id)
+
+        if removed:
+            logger.info(f"[HOT-REMOVE] Camera {camera_id} removed from pipeline")
+            return True, f"Camera {camera_id} stopped and removed"
+        else:
+            logger.warning(f"[HOT-REMOVE] Camera {camera_id} was not found in camera manager")
+            return True, f"Camera {camera_id} was not active (already stopped)"
+
+    def _wait_for_camera_video_threads(self, camera_id: str, timeout: float = 30.0):
+        """
+        Join any video-generation threads that are writing output for *camera_id*.
+
+        Video threads are stored in self._video_threads (a list of threading.Thread objects).
+        We identify relevant threads by their name, which is set to include the camera_id
+        when they are started in _create_event / _generate_event_video.
+        """
+        with self._video_threads_lock:
+            threads_to_wait = [
+                t for t in self._video_threads
+                if t.is_alive() and camera_id in t.name
+            ]
+
+        if not threads_to_wait:
+            return
+
+        logger.info(
+            f"[HOT-REMOVE] Waiting for {len(threads_to_wait)} video thread(s) "
+            f"for camera {camera_id} to finish (timeout={timeout}s each)…"
+        )
+        for thread in threads_to_wait:
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                logger.warning(
+                    f"[HOT-REMOVE] Video thread {thread.name} did not finish within {timeout}s"
+                )
 
     def get_stats(self) -> Dict:
         """Get application statistics"""
@@ -2386,7 +3215,7 @@ class SafetyComplianceEdge:
             'cameras': self.camera_manager.get_stats() if self.camera_manager else {},
             'events_pending': self.upload_queue.get_queue_size() if self.upload_queue else 0,
             'connectivity': self.connectivity_monitor.is_connected if self.connectivity_monitor else False,
-            'rules': self.rule_engine.get_stats() if self.rule_engine else {}
+            'rules': {cid: eng.get_stats() for cid, eng in self.rule_engines.items()}
         }
         
         # Add FPS tracking statistics
@@ -2410,6 +3239,14 @@ class SafetyComplianceEdge:
         # Add Kafka statistics
         if self.kafka_producer:
             stats['kafka'] = self.kafka_producer.get_stats()
+
+        # Add MinIO, MongoDB, Redis statistics
+        if self.minio_uploader:
+            stats['minio'] = self.minio_uploader.get_stats()
+        if self.mongo_writer:
+            stats['mongodb'] = self.mongo_writer.get_stats()
+        if self.redis_publisher:
+            stats['redis'] = self.redis_publisher.get_stats()
 
         return stats
 
@@ -2456,223 +3293,14 @@ class SafetyComplianceEdge:
         except Exception as e:
             logger.error(f"Failed to export event to JSON: {e}", exc_info=True)
 
-    def _create_annotated_video_from_frames(self, event, violation, camera_id: str, captured_frames: list):
-        """Create annotated video from pre-captured frames"""
-        try:
-            import cv2
-            import numpy as np
-            from pathlib import Path
-
-            logger.info(f"[VIDEO] Creating annotated video for event {event.id} from {len(captured_frames)} pre-captured frames...")
-
-            if not captured_frames:
-                logger.error(f"[VIDEO] No captured frames provided for event {event.id}")
-                return
-
-            # Prepare video output path
-            output_dir = Path(self.video_output_dir)
-            video_filename = f"{event.id}_{camera_id}_{int(event.timestamp)}.mp4"
-            video_path = output_dir / video_filename
-
-            # Get frame dimensions
-            first_frame = captured_frames[0][0]
-            h, w = first_frame.shape[:2]
-            logger.info(f"[VIDEO] Frame dimensions: {w}x{h}")
-
-            # Create video writer - try different codecs if mp4v fails
-            codecs_to_try = ['mp4v', 'XVID', 'MJPG', 'X264']
-            writer = None
-            codec_used = None
-            
-            # Calculate FPS from timestamps
-            if len(captured_frames) > 1:
-                time_span = captured_frames[-1][1] - captured_frames[0][1]
-                fps = len(captured_frames) / max(0.1, time_span)
-            else:
-                fps = 15.0
-            fps = max(1.0, min(fps, 30.0))  # Clamp FPS between 1 and 30
-            
-            for codec in codecs_to_try:
-                try:
-                    fourcc = cv2.VideoWriter_fourcc(*codec)
-                    writer = cv2.VideoWriter(str(video_path), fourcc, fps, (w, h))
-                    
-                    if writer.isOpened():
-                        codec_used = codec
-                        logger.info(f"[VIDEO] Video writer opened with codec {codec}, fps: {fps:.2f}, size: {w}x{h}")
-                        break
-                    else:
-                        writer.release()
-                        writer = None
-                except Exception as e:
-                    logger.warning(f"[VIDEO] Failed to open video writer with codec {codec}: {e}")
-                    if writer:
-                        writer.release()
-                        writer = None
-            
-            if not writer or not writer.isOpened():
-                logger.error(f"[VIDEO] Failed to open video writer with any codec: {video_path} (size: {w}x{h})")
-                return
-
-            try:
-                frames_written = 0
-                for frame, frame_timestamp in captured_frames:
-                    frame_copy = frame.copy()
-
-                    # Only annotate frames near the event timestamp
-                    time_diff = abs(frame_timestamp - event.timestamp)
-                    if time_diff <= 1.0:  # Within 1 second of event
-                        # Draw bounding boxes
-                        for i, bbox in enumerate(event.bboxes):
-                            if len(bbox) == 4:
-                                x1, y1, x2, y2 = map(int, bbox)
-                                
-                                # Choose color based on severity
-                                if event.severity == 'critical':
-                                    color = (0, 0, 255)  # Red
-                                elif event.severity == 'high':
-                                    color = (0, 165, 255)  # Orange
-                                else:
-                                    color = (0, 255, 255)  # Yellow
-
-                                # Draw bounding box
-                                cv2.rectangle(frame_copy, (x1, y1), (x2, y2), color, 2)
-
-                                # Draw label
-                                track_id = event.track_ids[i] if i < len(event.track_ids) else -1
-                                label = f"{violation.rule_name} (ID:{track_id})"
-                                
-                                # Calculate text size for background
-                                (text_width, text_height), baseline = cv2.getTextSize(
-                                    label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
-                                )
-                                
-                                # Draw text background
-                                cv2.rectangle(
-                                    frame_copy,
-                                    (x1, y1 - text_height - 10),
-                                    (x1 + text_width, y1),
-                                    color,
-                                    -1
-                                )
-                                
-                                # Draw text
-                                cv2.putText(
-                                    frame_copy,
-                                    label,
-                                    (x1, y1 - 5),
-                                    cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.6,
-                                    (255, 255, 255),
-                                    2
-                                )
-
-                        # Draw event info overlay
-                        info_text = f"Event: {violation.rule_name} | Severity: {event.severity}"
-                        cv2.putText(
-                            frame_copy,
-                            info_text,
-                            (10, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.7,
-                            (0, 255, 0),
-                            2
-                        )
-
-                    # Write frame
-                    if frame_copy.shape[:2] != (h, w):
-                        frame_copy = cv2.resize(frame_copy, (w, h))
-                    writer.write(frame_copy)
-                    frames_written += 1
-
-                writer.release()
-                
-                # Verify video file was created
-                if video_path.exists():
-                    file_size = video_path.stat().st_size
-                    if file_size > 0:
-                        logger.info(f"[VIDEO] ✅ Annotated video created successfully: {video_path}")
-                        logger.info(f"[VIDEO]    Details: {frames_written} frames, {fps:.1f} fps, codec: {codec_used}, size: {file_size} bytes")
-                    else:
-                        logger.error(f"[VIDEO] ❌ Video file exists but is empty: {video_path} (0 bytes)")
-                        if video_path.exists():
-                            video_path.unlink()
-                else:
-                    logger.error(f"[VIDEO] ❌ Video file was not created: {video_path}")
-
-            except Exception as e:
-                logger.error(f"[VIDEO] Error creating annotated video: {e}", exc_info=True)
-                writer.release()
-                if video_path.exists():
-                    video_path.unlink()
-
-        except ImportError:
-            logger.error("[VIDEO] OpenCV not available for video annotation")
-        except Exception as e:
-            logger.error(f"[VIDEO] Failed to create annotated video: {e}", exc_info=True)
-
-    def _create_annotated_video(self, event, violation, camera_id: str):
-        """Create annotated video for event with bounding boxes and labels (fallback method using buffer)"""
-        try:
-            import cv2
-            import numpy as np
-            from pathlib import Path
-
-            logger.info(f"Creating annotated video for event {event.id}...")
-
-            # Get clip frames from frame buffer
-            buffer = self.frame_buffer.get_buffer(camera_id)
-            if not buffer:
-                logger.warning(f"No frame buffer available for camera {camera_id}")
-                return
-
-            # Check buffer status first
-            buffer_size = len(buffer) if hasattr(buffer, '__len__') else 0
-            oldest = buffer.oldest_timestamp if hasattr(buffer, 'oldest_timestamp') else None
-            newest = buffer.newest_timestamp if hasattr(buffer, 'newest_timestamp') else None
-            logger.info(f"[VIDEO] Buffer status for {camera_id}: {buffer_size} frames, range: {oldest}-{newest}, event timestamp: {event.timestamp}")
-
-            # Get frames around event timestamp (5s before, 5s after)
-            clip_frames = buffer.get_clip_frames(
-                event.timestamp,
-                pre_seconds=5.0,
-                post_seconds=5.0
-            )
-
-            if not clip_frames:
-                logger.warning(f"[VIDEO] No frames available for event {event.id} (timestamp: {event.timestamp}, buffer range: {oldest}-{newest}, buffer size: {buffer_size})")
-                # Try to get any available frames as fallback
-                if buffer_size > 0:
-                    logger.info(f"[VIDEO] Attempting to get latest frames as fallback...")
-                    all_frames = buffer.get_frames(count=min(100, buffer_size))
-                    if all_frames:
-                        logger.info(f"[VIDEO] Using {len(all_frames)} latest frames as fallback")
-                        clip_frames = all_frames
-                    else:
-                        logger.error(f"[VIDEO] Could not retrieve any frames from buffer")
-                        return
-                else:
-                    logger.error(f"[VIDEO] Frame buffer is empty, cannot create video")
-                    return
-
-            logger.info(f"[VIDEO] Found {len(clip_frames)} frames for event {event.id}")
-            
-            # Convert to captured frames format and use the other method
-            captured_frames = [(f.frame.copy(), f.timestamp) for f in clip_frames]
-            self._create_annotated_video_from_frames(event, violation, camera_id, captured_frames)
-
-        except ImportError:
-            logger.error("OpenCV not available for video annotation")
-        except Exception as e:
-            logger.error(f"Failed to create annotated video: {e}", exc_info=True)
 
 
 def main():
-    
+    init_csv()
 
     """Main entry point"""
     parser = argparse.ArgumentParser(description='Safety Compliance Edge Application')
-    parser.add_argument('--config', type=str, default='configs/edge/food_inspection_config_mod.yaml',
+    parser.add_argument('--config', type=str, default="configs/config_Reception_Area_Safety_Compliance.yaml",
                        help='Path to configuration file')
     parser.add_argument('--debug', action='store_true', default=False, 
                        help='Enable debug-level logging for detailed pipeline tracking')
@@ -2682,7 +3310,7 @@ def main():
                        help='Directory for annotated event videos (optional)')
     parser.add_argument('--video-clip-duration', type=float, default=1.0,
                        help='Duration in seconds for video clips (default: 1.0)')
-    parser.add_argument('--max-frames', type=int, default=10,
+    parser.add_argument('--max-frames', type=int, default=1000,
                        help='Stop after processing N frames (optional)')
     parser.add_argument('--duration', type=float, default=None,
                        help='Stop after N seconds (optional)')
@@ -2718,6 +3346,7 @@ def main():
     try:
         app.initialize()
         app.start()
+        # app.camera_manager.start_all() # only for direct debug
 
         start_time = time.time()
         initial_frame_count = app._frame_count

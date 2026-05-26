@@ -247,6 +247,12 @@ class ByteTracker:
         )
         self.removed_stracks.extend(removed_stracks)
 
+        # Free track history for removed tracks and cap the removed list
+        for track in removed_stracks:
+            self.track_histories.pop(track.track_id, None)
+        if len(self.removed_stracks) > 500:
+            self.removed_stracks = self.removed_stracks[-250:]
+
         # Build output
         output_stracks = [track for track in self.tracked_stracks if track.is_activated]
 

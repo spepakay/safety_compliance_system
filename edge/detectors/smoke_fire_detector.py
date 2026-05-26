@@ -50,7 +50,7 @@ class SmokeFireDetector:
                  model_path: str,
                  device: str = 'cpu',
                  temporal_window: int = 10,
-                 confidence_threshold: float = 0.6,
+                 confidence_threshold: float = 0.3,
                  temporal_threshold: float = 0.3,
                  use_onnx: bool = False):
         """
@@ -147,7 +147,7 @@ class SmokeFireDetector:
                 if temporal_score >= self.temporal_threshold:
                     alert = {
                         'type': det['class_name'],
-                        'hazard_type': det['class_name'],
+                        'label': det['class_name'],
                         'confidence': det['confidence'],
                         'bbox': det['bbox'],
                         'severity': severity,

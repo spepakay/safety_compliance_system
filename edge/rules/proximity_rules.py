@@ -154,6 +154,10 @@ class ProximityDetector:
                 if zone_config and vehicle_type not in zone_config.vehicle_types:
                     continue
 
+                # Skip if person is inside the vehicle (e.g. operator seated in forklift cab)
+                if self._is_person_inside_vehicle(person_bbox, vehicle_bbox):
+                    continue
+
                 # Estimate distance
                 distance = self._estimate_distance(person_bbox, vehicle_bbox)
 
@@ -181,6 +185,31 @@ class ProximityDetector:
                     events.append(event)
 
         return events
+
+    def _is_person_inside_vehicle(self, person_bbox: List[float], vehicle_bbox: List[float],
+                                   overlap_threshold: float = 0.5) -> bool:
+        """Return True if the person bbox is significantly contained within the vehicle bbox.
+
+        Computes intersection area / person area. If more than overlap_threshold (default 50%)
+        of the person's bbox is inside the vehicle's bbox, the person is treated as being
+        inside the vehicle (e.g. operator in forklift cab) and no proximity alert is raised.
+        """
+        px1, py1, px2, py2 = person_bbox
+        vx1, vy1, vx2, vy2 = vehicle_bbox
+
+        ix1, iy1 = max(px1, vx1), max(py1, vy1)
+        ix2, iy2 = min(px2, vx2), min(py2, vy2)
+
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+
+        intersection = (ix2 - ix1) * (iy2 - iy1)
+        person_area = (px2 - px1) * (py2 - py1)
+
+        if person_area <= 0:
+            return False
+
+        return (intersection / person_area) >= overlap_threshold
 
     def _estimate_distance(self, bbox1: List[float], bbox2: List[float]) -> float:
         """Estimate distance between two bounding boxes"""

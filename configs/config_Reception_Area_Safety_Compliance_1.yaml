@@ -1,0 +1,172 @@
+pipeline:
+  type: safety_compliance
+device:
+  device_id: edge_local_server
+  name: Local_server
+  site_id: Head Office
+  backend_url: disabled
+kafka:
+  enabled: false
+  bootstrap_servers: localhost:9092
+  topic: safety-events
+  acks: all
+  retries: 3
+minio:
+  enabled: true
+  endpoint: minio:9000
+  access_key: minioadmin
+  secret_key: minioadmin
+  bucket_snapshots: snapshots
+  bucket_clips: video-clips
+  secure: false
+mongodb:
+  enabled: true
+  uri: mongodb://mongodb:27017/
+  database: warehouse_safety
+redis:
+  enabled: true
+  url: redis://redis:6379
+  alerts_channel: safety_alerts
+max_cameras: 8
+target_fps: 15
+frame_buffer_seconds: 30
+pixels_per_meter: 50
+enable_video_clips: true
+pre_event_seconds: 5
+post_event_seconds: 5
+clip_output_dir: /tmp/event_clips
+debug_visualization:
+  enabled: true
+  output_dir: output/videos/debug
+  draw_detections: true
+  draw_tracks: true
+  draw_violations: true
+queue_db_path: /tmp/event_queue.db
+max_queue_size: 10000
+alarms:
+  periodic_interval_seconds: 4
+  pre_event_seconds: 0.5
+  post_event_seconds: 0.5
+  enabled: true
+tracker_max_age: 30
+tracker_min_hits: 3
+detection:
+  device: cpu
+  confidence_threshold: 0.5
+  object_model: models/yolov8n.pt
+  ppe_model: models/ppe_detector.pt
+  smoke_fire_model: models/smoke_fire.pt
+  key_point_det_model: models/key_point_detection.pt
+  vehicle_det_model: models/vehicle.pt
+  action_recognition_model: models/action_recognition.h5
+  enable_ppe: true
+  enable_vehicle: true
+  enable_smoke_fire: true
+  enable_action_recognition: true
+  vehicle_classes:
+  - forklift
+  - truck
+  - loader
+  - pallet_jack
+  default_ppe_required:
+  - Safety Vest
+  - Hard Hat
+  temporal_window: 10
+cameras:
+- camera_id: C-101
+  rtsp_url: /home/saikrishna/Desktop/work/video_surviellance/data/ppe/runway/openart-a8e64b9c7de2e3848f9d46b017c55db5-4b72618b-59c0-4018-bf82-844887eb0bf3_1778752043434_39718436.mp4
+  name: Loading Camera A
+  location: Reception Area
+  enabled: true
+  target_fps: 15
+  zonals:
+  - Reception Area
+  zones:
+  - default
+rules:
+  zones:
+  - id: default
+    name: Default
+    polygon:
+    - - 6
+      - 1072
+    - - 6
+      - 503
+    - - 113
+      - 493
+    - - 191
+      - 390
+    - - 130
+      - 26
+    - - 1506
+      - 4
+    - - 1513
+      - 129
+    - - 1704
+      - 129
+    - - 1761
+      - 163
+    - - 1842
+      - 167
+    - - 1864
+      - 142
+    - - 1900
+      - 130
+    - - 1891
+      - 181
+    - - 1906
+      - 307
+    - - 1915
+      - 496
+    - - 1912
+      - 512
+    - - 1262
+      - 514
+    - - 1255
+      - 607
+    - - 1255
+      - 657
+    - - 1244
+      - 756
+    - - 1272
+      - 937
+    - - 1917
+      - 959
+    - - 1904
+      - 1058
+    type: restricted
+    ppe_required:
+    - Hardhat
+    - Safety Vest
+  rules:
+  - id: safety_vest_required
+    name: Safety Vest Required
+    conditions:
+    - type: ppe_missing
+      parameters:
+        items:
+        - Hardhat
+        - Safety Vest
+    severity: high
+    cooldown_seconds: 300
+    enabled: true
+    zone_ids:
+    - default
+  - id: hardhat_required
+    name: Hardhat required
+    conditions:
+    - type: ppe_missing
+      parameters:
+        items:
+        - Hardhat
+        - Safety Vest
+    severity: high
+    cooldown_seconds: 300
+    enabled: true
+    zone_ids:
+    - default
+logging:
+  level: INFO
+  file: logs/edge_node.log
+  max_size_mb: 100
+  backup_count: 5

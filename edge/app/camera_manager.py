@@ -10,6 +10,7 @@ from typing import Dict, Optional, List, Callable, Any
 from dataclasses import dataclass, field
 from enum import Enum
 import numpy as np
+import cv2
 
 logger = logging.getLogger(__name__)
 
@@ -115,10 +116,13 @@ class CameraStream:
     def stop(self):
         """Stop camera stream"""
         self._stop_event.set()
-        if self._capture_thread:
-            self._capture_thread.join(timeout=5.0)
-
+        # Release the capture device FIRST so any blocking cap.read() call
+        # fails immediately rather than waiting up to reconnect_delay_seconds.
         self._release_capture()
+        if self._capture_thread and self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=5.0)
+            if self._capture_thread.is_alive():
+                logger.warning(f"Camera {self.config.camera_id}: capture thread still alive after stop timeout")
         self.status.state = CameraState.STOPPED
         logger.info(f"Camera stream stopped: {self.config.camera_id}")
 
@@ -140,95 +144,102 @@ class CameraStream:
     def _capture_loop(self):
         """Main capture loop"""
         consecutive_failures = 0
-        max_failures_before_log = 10  # Log after 10 consecutive failures
+        max_failures_before_log = 10
         frames_logged = 0
         last_log_time = time.time()
-        
+
         while not self._stop_event.is_set():
             try:
-                # Connect if needed
+                # Connect if needed — bail out immediately if stop was requested
                 if self._cap is None or not self._cap.isOpened():
                     if not self._connect():
-                        time.sleep(self.config.reconnect_delay_seconds)
+                        # Wait for reconnect delay, but wake immediately on stop
+                        if self._stop_event.wait(timeout=self.config.reconnect_delay_seconds):
+                            break
                         continue
+
+                # Check stop again before blocking in cap.read()
+                if self._stop_event.is_set():
+                    break
 
                 # Capture frame
                 read_start = time.time()
                 ret, frame = self._cap.read()
                 read_time = time.time() - read_start
-                
+
                 if self.status.frame_count < 5:
                     logger.debug(f"[CAPTURE] Camera {self.config.camera_id}: Frame read took {read_time*1000:.2f}ms, ret={ret}")
 
                 if not ret or frame is None:
+                    # Local file: seek back to frame 0 to loop instead of reconnecting
+                    if self._cap is not None and self._is_local_file(self.config.rtsp_url):
+                        logger.info(f"Camera {self.config.camera_id}: End of file reached, looping back to start")
+                        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        continue
+
                     consecutive_failures += 1
                     self.status.error_count += 1
                     self.status.last_error = "Failed to read frame"
-                    
-                    # Log after multiple failures to avoid spam
+
                     if consecutive_failures >= max_failures_before_log:
                         logger.warning(f"Camera {self.config.camera_id}: Failed to read frame "
-                                     f"({consecutive_failures} consecutive failures). "
-                                     f"Stream URL: {self.config.rtsp_url}. "
-                                     f"Cap opened: {self._cap.isOpened() if self._cap else False}")
-                        consecutive_failures = 0  # Reset counter
-                    
+                                       f"({consecutive_failures} consecutive failures). "
+                                       f"Stream URL: {self.config.rtsp_url}.")
+                        consecutive_failures = 0
+
                     self._release_capture()
-                    time.sleep(0.1)  # Small delay before retry
+                    # Short interruptible wait before reconnect attempt
+                    if self._stop_event.wait(timeout=0.1):
+                        break
                     continue
 
-                # Success - reset failure counter
+                # Success
                 consecutive_failures = 0
                 timestamp = time.time()
-                
-                # Log first few frames and periodically
+
                 frames_logged += 1
                 if frames_logged <= 5 or (time.time() - last_log_time) >= 5.0:
                     logger.info(f"Camera {self.config.camera_id}: Frame captured successfully "
-                              f"(frame #{self.status.frame_count + 1}, shape: {frame.shape})")
+                                f"(frame #{self.status.frame_count + 1}, shape: {frame.shape})")
                     last_log_time = time.time()
 
-                # Resize if needed
                 if self.config.resolution:
                     frame = self._resize_frame(frame)
 
-                # Update statistics
                 self.status.frame_count += 1
                 self.status.last_frame_time = timestamp
                 self.status.state = CameraState.STREAMING
                 self._update_fps()
 
-                # Add to queue (drop old frames if full)
+                # Add to queue (drop oldest if full)
                 try:
                     self._frame_queue.put_nowait(frame)
                 except queue.Full:
                     try:
                         self._frame_queue.get_nowait()
                         self._frame_queue.put_nowait(frame)
-                    except:
+                    except Exception:
                         pass
 
-                # Call callback if set
+                # Deliver frame to callback — check stop first
+                if self._stop_event.is_set():
+                    break
+
                 if self.frame_callback:
-                    callback_start = time.time()
                     try:
                         if self.status.frame_count <= 5 or self.status.frame_count % 50 == 0:
                             logger.info(f"[CAPTURE] Camera {self.config.camera_id}: Calling frame callback for frame #{self.status.frame_count}")
                         self.frame_callback(self.config.camera_id, frame, timestamp)
-                        callback_time = time.time() - callback_start
-                        if self.status.frame_count <= 5:
-                            logger.debug(f"[CAPTURE] Camera {self.config.camera_id}: Callback returned in {callback_time*1000:.2f}ms")
                     except Exception as e:
                         logger.error(f"[CAPTURE] Frame callback error for {self.config.camera_id}: {e}", exc_info=True)
-                else:
-                    logger.warning(f"[CAPTURE] Camera {self.config.camera_id}: No frame callback set!")
 
-                # Rate limiting
+                # FPS throttle — interruptible so stop is noticed quickly
                 if self.config.target_fps > 0:
                     frame_time = 1.0 / self.config.target_fps
                     elapsed = time.time() - timestamp
-                    if elapsed < frame_time:
-                        time.sleep(frame_time - elapsed)
+                    remaining = frame_time - elapsed
+                    if remaining > 0:
+                        self._stop_event.wait(timeout=remaining)
 
             except Exception as e:
                 self.status.error_count += 1
@@ -236,10 +247,23 @@ class CameraStream:
                 self.status.state = CameraState.ERROR
                 logger.error(f"Camera {self.config.camera_id} error: {e}", exc_info=True)
                 self._release_capture()
-                time.sleep(self.config.reconnect_delay_seconds)
+                if self._stop_event.wait(timeout=self.config.reconnect_delay_seconds):
+                    break
+
+        logger.info(f"Camera {self.config.camera_id}: capture loop exited")
+
+    @staticmethod
+    def _is_local_file(url: str) -> bool:
+        """Return True if the source is a local file rather than a network stream."""
+        lowered = url.lower()
+        return not any(lowered.startswith(prefix) for prefix in ("rtsp://", "rtsps://", "rtmp://", "http://", "https://"))
 
     def _connect(self) -> bool:
         """Connect to camera"""
+        # Bail immediately if stop has been requested
+        if self._stop_event.is_set():
+            return False
+
         try:
             import cv2
         except ImportError:
@@ -249,7 +273,8 @@ class CameraStream:
         self.status.state = CameraState.CONNECTING
         self.status.reconnect_attempts += 1
 
-        if self.status.reconnect_attempts > self.config.max_reconnect_attempts:
+        # Local files don't need reconnection — treat exhausted attempts as fatal only for streams.
+        if self.status.reconnect_attempts > self.config.max_reconnect_attempts and not self._is_local_file(self.config.rtsp_url):
             self.status.state = CameraState.ERROR
             self.status.last_error = "Max reconnection attempts exceeded"
             logger.error(f"Camera {self.config.camera_id}: Max reconnection attempts exceeded")
@@ -258,7 +283,6 @@ class CameraStream:
         logger.info(f"Connecting to camera {self.config.camera_id}: {self.config.rtsp_url}")
 
         try:
-            # Configure RTSP options for better reliability
             self._cap = cv2.VideoCapture(self.config.rtsp_url, cv2.CAP_FFMPEG)
 
             # Set buffer size
@@ -268,7 +292,7 @@ class CameraStream:
                 self.status.state = CameraState.CONNECTED
                 self.status.reconnect_attempts = 0
                 logger.info(f"Camera {self.config.camera_id} connected")
-                
+
                 # Test read immediately to verify stream is working
                 test_ret, test_frame = self._cap.read()
                 if test_ret and test_frame is not None:
@@ -277,10 +301,10 @@ class CameraStream:
                 else:
                     logger.warning(f"Camera {self.config.camera_id}: Connected but cannot read frames. "
                                   f"Stream may not be ready yet. ret={test_ret}, frame={test_frame is not None}")
-                
+
                 return True
             else:
-                self.status.last_error = "Failed to open RTSP stream"
+                self.status.last_error = "Failed to open stream"
                 logger.error(f"Camera {self.config.camera_id}: Failed to open stream: {self.config.rtsp_url}")
                 return False
 

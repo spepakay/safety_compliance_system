@@ -125,9 +125,12 @@ class AlarmScheduler:
             camera_id: Camera identifier
             violation_details: Details about the violation
         """
+        if self._stop_event.is_set():
+            return
+
         key = (track_id, rule_id, camera_id)
         current_time = time.time()
-        
+
         with self._lock:
             if key not in self._active_violations:
                 # New violation - create entry
@@ -177,6 +180,24 @@ class AlarmScheduler:
                 del self._active_violations[key]
                 logger.debug(f"Cleared violation: track_id={track_id}, rule_id={rule_id}, camera_id={camera_id}")
     
+    def clear_camera(self, camera_id: str):
+        """
+        Remove all active violations and scheduled alarms for a camera.
+        Call this when a camera is stopped to prevent stale periodic alarms.
+        """
+        with self._lock:
+            violation_keys = [k for k in self._active_violations if k[2] == camera_id]
+            for key in violation_keys:
+                del self._active_violations[key]
+
+            alarm_ids = [aid for aid, a in self._scheduled_alarms.items() if a.camera_id == camera_id]
+            for aid in alarm_ids:
+                del self._scheduled_alarms[aid]
+
+        if violation_keys or alarm_ids:
+            logger.info(f"[ALARM] Cleared {len(violation_keys)} violations and "
+                        f"{len(alarm_ids)} scheduled alarms for camera {camera_id}")
+
     def schedule_pre_event_alarm(self,
                                  event_timestamp: float,
                                  track_id: int,
@@ -319,19 +340,21 @@ class AlarmScheduler:
                 logger.error(f"Error in scheduled alarm loop: {e}")
                 self._stop_event.wait(check_interval)
     
-    def cleanup_stale_violations(self, active_track_ids: Set[int]):
+    def cleanup_stale_violations(self, camera_id: str, active_track_ids: Set[int]):
         """
-        Clean up violations for tracks that are no longer active
-        
+        Clean up violations for tracks that are no longer active on a specific camera.
+
         Args:
-            active_track_ids: Set of currently active track IDs
+            camera_id: Only violations belonging to this camera are considered.
+            active_track_ids: Track IDs currently active on that camera. Violations
+                whose track_id is absent from this set are removed.
         """
         with self._lock:
             keys_to_remove = []
             for key, violation in self._active_violations.items():
-                if violation.track_id not in active_track_ids:
+                if violation.camera_id == camera_id and violation.track_id not in active_track_ids:
                     keys_to_remove.append(key)
-            
+
             for key in keys_to_remove:
                 del self._active_violations[key]
                 logger.debug(f"Cleaned up stale violation: {key}")
